@@ -1,1 +1,80 @@
+name: Build Windows EXE
 
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Download AI models
+        shell: pwsh
+        run: |
+          $modelDir = "DrawGuessAutoPainter/Models"
+          New-Item -ItemType Directory -Force -Path $modelDir | Out-Null
+
+          $models = @(
+            @{
+              Name = "u2net.onnx"
+              Url = "https://huggingface.co/baby2008/u2net-onnx/resolve/main/u2net.onnx"
+              Sha256 = "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491"
+            },
+            @{
+              Name = "anime.onnx"
+              Url = "https://huggingface.co/BritishWerewolf/IS-Net-Anime/resolve/99b14ab0ce4311317febbfad1d2fc00da5ea6d90/onnx/model.onnx"
+              Sha256 = "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99"
+            }
+          )
+
+          foreach ($model in $models) {
+            $path = Join-Path $modelDir $model.Name
+            Write-Host "Downloading $($model.Name)..."
+
+            curl.exe -L --fail --retry 3 $model.Url -o $path
+            if ($LASTEXITCODE -ne 0) {
+              throw "Download failed: $($model.Name)"
+            }
+
+            $actual = (Get-FileHash $path -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $model.Sha256) {
+              throw "SHA256 verification failed: $($model.Name)"
+            }
+
+            Write-Host "$($model.Name) SHA256 verified."
+          }
+
+      - name: Find and publish project
+        shell: pwsh
+        run: |
+          $project = Get-ChildItem -Path "DrawGuessAutoPainter" -Filter "*.csproj" -Recurse |
+            Select-Object -First 1
+
+          if (-not $project) {
+            throw "Project file not found."
+          }
+
+          dotnet publish $project.FullName `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o publish
+
+      - name: Upload Windows EXE and AI models
+        uses: actions/upload-artifact@v4
+        with:
+          name: DrawGuess-AutoPainter-Windows-x64
+          path: publish/
+          if-no-files-found: error
