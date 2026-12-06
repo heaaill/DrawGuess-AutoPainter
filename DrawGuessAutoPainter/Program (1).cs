@@ -301,12 +301,14 @@ public sealed class MainForm : Form
         bool[] foreground = new bool[w * h];
         float maskThreshold = 0.58f - (detailValue - 20) * (0.20f / 75f);
         for (int i = 0; i < foreground.Length; i++) foreground[i] = softenedMask[i] >= maskThreshold;
-        RemoveTinyComponents(foreground, w, h, Math.Max(10, 36 - detailValue / 4));
+        // 过滤 AI 分割产生的小孤岛，避免背景噪声变成独立线稿。
+        RemoveTinyComponents(foreground, w, h, Math.Max(35, 100 - detailValue / 2));
 
         byte[] gray = ReadGray(work);
         byte[] smooth = SmoothGray(gray, w, h);
         bool[] edge = new bool[w * h];
-        int gradientThreshold = 285 - detailValue * 2;
+        // 提高内部纹理边缘的门槛：优先画主体结构，而不是衣服/毛发/阴影里的细碎纹理。
+        int gradientThreshold = 390 - detailValue * 2;
         for (int y = 1; y < h - 1; y++)
         for (int x = 1; x < w - 1; x++)
         {
@@ -331,11 +333,14 @@ public sealed class MainForm : Form
             edge[i] = gx * gx + gy * gy > gradientThreshold * gradientThreshold;
         }
 
+        // 先闭合边缘上的 1 像素小缺口，再细化和过滤短碎线。
+        CloseBinaryGaps(edge, w, h);
         ThinBinaryImage(edge, w, h);
-        RemoveTinyComponents(edge, w, h, Math.Max(4, 12 - detailValue / 12));
+        RemoveTinyComponents(edge, w, h, Math.Max(14, 38 - detailValue / 5));
+        double minimumStrokeLength = Math.Max(18, 30 - detailValue * 0.12);
         var paths = TraceContours(edge, w, h)
-            .Where(p => p.Count >= 3 && PathLength(p) >= Math.Max(5, 10 - detailValue / 12.0))
-            .Select(p => SimplifyPath(p, detailValue >= 75 ? 0.75 : 1.05))
+            .Where(p => p.Count >= 5 && PathLength(p) >= minimumStrokeLength)
+            .Select(p => SimplifyPath(p, detailValue >= 75 ? 1.1 : 1.6))
             // 将折线拟合成平滑曲线，并按固定间距重新采样。
             .Select(SmoothCurvePath)
             .Where(p => p.Count >= 2)
@@ -415,23 +420,62 @@ public sealed class MainForm : Form
 
     private static float[] SmoothMask(float[] mask, int width, int height)
     {
+        // 5x5 Gaussian-like blur，比 3x3 更能压制分割边缘的毛刺。
+        int[] kernel = { 1, 4, 6, 4, 1 };
+        float[] temp = new float[mask.Length];
         float[] result = new float[mask.Length];
         for (int y = 0; y < height; y++)
         for (int x = 0; x < width; x++)
         {
-            float sum = 0f, weight = 0f;
-            for (int dy = -1; dy <= 1; dy++)
-            for (int dx = -1; dx <= 1; dx++)
+            float sum = 0, weight = 0;
+            for (int k = -2; k <= 2; k++)
             {
-                int nx = x + dx, ny = y + dy;
-                if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-                float w = (dx == 0 ? 2f : 1f) * (dy == 0 ? 2f : 1f);
-                sum += mask[ny * width + nx] * w;
-                weight += w;
+                int nx = x + k;
+                if (nx < 0 || nx >= width) continue;
+                sum += mask[y * width + nx] * kernel[k + 2];
+                weight += kernel[k + 2];
             }
-            result[y * width + x] = sum / Math.Max(1f, weight);
+            temp[y * width + x] = sum / weight;
+        }
+        for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            float sum = 0, weight = 0;
+            for (int k = -2; k <= 2; k++)
+            {
+                int ny = y + k;
+                if (ny < 0 || ny >= height) continue;
+                sum += temp[ny * width + x] * kernel[k + 2];
+                weight += kernel[k + 2];
+            }
+            result[y * width + x] = sum / weight;
         }
         return result;
+    }
+
+    // 闭运算：填补边缘上的微小断点，减少一条轮廓被拆成很多短线。
+    private static void CloseBinaryGaps(bool[] image, int width, int height)
+    {
+        bool[] dilated = new bool[image.Length];
+        for (int y = 1; y < height - 1; y++)
+        for (int x = 1; x < width - 1; x++)
+        {
+            int i = y * width + x;
+            for (int dy = -1; dy <= 1 && !dilated[i]; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+                if (image[(y + dy) * width + x + dx]) { dilated[i] = true; break; }
+        }
+        bool[] closed = new bool[image.Length];
+        for (int y = 1; y < height - 1; y++)
+        for (int x = 1; x < width - 1; x++)
+        {
+            bool all = true;
+            for (int dy = -1; dy <= 1 && all; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+                if (!dilated[(y + dy) * width + x + dx]) { all = false; break; }
+            closed[y * width + x] = all;
+        }
+        Array.Copy(closed, image, image.Length);
     }
 
     private static float[] BuildInputTensor(Bitmap bitmap, int size, bool animeModel)
@@ -726,7 +770,7 @@ public sealed class MainForm : Form
     private static List<Point> SmoothCurvePath(List<Point> points)
     {
         if (points.Count < 3) return points;
-        const double sampleSpacing = 2.0;
+        const double sampleSpacing = 1.0;
         var output = new List<Point>(points.Count * 3) { points[0] };
 
         bool IsSharp(int index)
@@ -857,8 +901,9 @@ public sealed class MainForm : Form
         double scale = Math.Min(cw / (double)strokeWidth, ch / (double)strokeHeight);
         double ox = tl.X + 10 + (cw - strokeWidth * scale) / 2.0;
         double oy = tl.Y + 10 + (ch - strokeHeight * scale) / 2.0;
-        int delay = speed.SelectedIndex switch { 0 => 12, 2 => 5, _ => 8 };
-        const double maxMovePixels = 4.0;
+        int delay = speed.SelectedIndex switch { 0 => 5, 2 => 2, _ => 3 };
+        // 更密集地发送鼠标坐标，降低游戏端把曲线看成折线/直线段的感觉。
+        const double maxMovePixels = 1.5;
         const int pressSettleMs = 25;
         const int strokeGapMs = 35;
 
