@@ -296,9 +296,11 @@ public sealed class MainForm : Form
             workGraphics.DrawImage(original, new Rectangle(0, 0, w, h));
         }
         float[] mask = RunSegmentation(work, modelFile);
+        // 先对 AI 概率掩膜做轻度平滑，降低主体边缘的锯齿和小孔洞。
+        float[] softenedMask = SmoothMask(mask, w, h);
         bool[] foreground = new bool[w * h];
-        float maskThreshold = 0.62f - (detailValue - 20) * (0.27f / 75f);
-        for (int i = 0; i < foreground.Length; i++) foreground[i] = mask[i] >= maskThreshold;
+        float maskThreshold = 0.58f - (detailValue - 20) * (0.20f / 75f);
+        for (int i = 0; i < foreground.Length; i++) foreground[i] = softenedMask[i] >= maskThreshold;
         RemoveTinyComponents(foreground, w, h, Math.Max(10, 36 - detailValue / 4));
 
         byte[] gray = ReadGray(work);
@@ -333,7 +335,9 @@ public sealed class MainForm : Form
         RemoveTinyComponents(edge, w, h, Math.Max(4, 12 - detailValue / 12));
         var paths = TraceContours(edge, w, h)
             .Where(p => p.Count >= 3 && PathLength(p) >= Math.Max(5, 10 - detailValue / 12.0))
-            .Select(p => SimplifyPath(p, detailValue >= 75 ? 0.8 : 1.15))
+            .Select(p => SimplifyPath(p, detailValue >= 75 ? 0.75 : 1.05))
+            // 将折线拟合成平滑曲线，并按固定间距重新采样。
+            .Select(SmoothCurvePath)
             .Where(p => p.Count >= 2)
             .OrderByDescending(PathLength)
             .ToList();
@@ -381,9 +385,19 @@ public sealed class MainForm : Form
             int[] dims = output.Dimensions.ToArray();
             int outH = dims[^2], outW = dims[^1];
             float[] raw = output.ToArray();
+            // U²-Net / IS-Net 的常见导出输出已经是概率值，不能逐张图 min-max：
+            // min-max 会把背景噪声也拉伸成前景，导致主体掩膜发花。
             float min = raw.Min(), max = raw.Max();
-            float range = Math.Max(1e-8f, max - min);
-            for (int i = 0; i < raw.Length; i++) raw[i] = Math.Clamp((raw[i] - min) / range, 0f, 1f);
+            if (min < -0.001f || max > 1.001f)
+            {
+                // 兼容导出为 logits 的模型输出。
+                for (int i = 0; i < raw.Length; i++)
+                    raw[i] = 1f / (1f + MathF.Exp(-Math.Clamp(raw[i], -30f, 30f)));
+            }
+            else
+            {
+                for (int i = 0; i < raw.Length; i++) raw[i] = Math.Clamp(raw[i], 0f, 1f);
+            }
 
             float[] result = new float[image.Width * image.Height];
             for (int y = 0; y < image.Height; y++)
@@ -399,6 +413,27 @@ public sealed class MainForm : Form
         }
     }
 
+    private static float[] SmoothMask(float[] mask, int width, int height)
+    {
+        float[] result = new float[mask.Length];
+        for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            float sum = 0f, weight = 0f;
+            for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                int nx = x + dx, ny = y + dy;
+                if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+                float w = (dx == 0 ? 2f : 1f) * (dy == 0 ? 2f : 1f);
+                sum += mask[ny * width + nx] * w;
+                weight += w;
+            }
+            result[y * width + x] = sum / Math.Max(1f, weight);
+        }
+        return result;
+    }
+
     private static float[] BuildInputTensor(Bitmap bitmap, int size, bool animeModel)
     {
         var rect = new Rectangle(0, 0, size, size);
@@ -408,8 +443,13 @@ public sealed class MainForm : Form
             byte[] pixels = new byte[data.Stride * size];
             Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
             float[] tensor = new float[3 * size * size];
-            float[] mean = { 0.485f, 0.456f, 0.406f };
-            float[] std = animeModel ? new[] { 1.0f, 1.0f, 1.0f } : new[] { 0.229f, 0.224f, 0.225f };
+            // U²-Net 使用 ImageNet mean/std；IS-Net Anime 使用 [0,1] RGB 输入。
+            float[] mean = animeModel
+                ? new[] { 0f, 0f, 0f }
+                : new[] { 0.485f, 0.456f, 0.406f };
+            float[] std = animeModel
+                ? new[] { 1.0f, 1.0f, 1.0f }
+                : new[] { 0.229f, 0.224f, 0.225f };
             int plane = size * size;
             for (int y = 0; y < size; y++)
             for (int x = 0; x < size; x++)
@@ -679,6 +719,63 @@ public sealed class MainForm : Form
         var simplified = new List<Point>();
         for (int i = 0; i < points.Count; i++) if (keep[i]) simplified.Add(points[i]);
         return simplified;
+    }
+
+    // Catmull-Rom 曲线拟合：让预览和实际鼠标绘画共用平滑后的路径。
+    // 急转弯处保留折角，避免眼角、耳尖、爪尖等结构被过度圆滑。
+    private static List<Point> SmoothCurvePath(List<Point> points)
+    {
+        if (points.Count < 3) return points;
+        const double sampleSpacing = 2.0;
+        var output = new List<Point>(points.Count * 3) { points[0] };
+
+        bool IsSharp(int index)
+        {
+            if (index <= 0 || index >= points.Count - 1) return false;
+            Point a = points[index - 1], b = points[index], c = points[index + 1];
+            double ax = a.X - b.X, ay = a.Y - b.Y;
+            double cx = c.X - b.X, cy = c.Y - b.Y;
+            double al = Math.Sqrt(ax * ax + ay * ay), cl = Math.Sqrt(cx * cx + cy * cy);
+            if (al < 0.001 || cl < 0.001) return false;
+            double cosine = (ax * cx + ay * cy) / (al * cl);
+            return cosine > -0.45; // 内角较尖时不做曲线圆角
+        }
+
+        for (int i = 0; i < points.Count - 1; i++)
+        {
+            Point p0 = points[Math.Max(0, i - 1)];
+            Point p1 = points[i];
+            Point p2 = points[i + 1];
+            Point p3 = points[Math.Min(points.Count - 1, i + 2)];
+            double dx = p2.X - p1.X, dy = p2.Y - p1.Y;
+            double distance = Math.Sqrt(dx * dx + dy * dy);
+            int steps = Math.Max(1, (int)Math.Ceiling(distance / sampleSpacing));
+            bool linear = IsSharp(i) || IsSharp(i + 1);
+
+            for (int step = 1; step <= steps; step++)
+            {
+                double t = step / (double)steps;
+                double x, y;
+                if (linear)
+                {
+                    x = p1.X + (p2.X - p1.X) * t;
+                    y = p1.Y + (p2.Y - p1.Y) * t;
+                }
+                else
+                {
+                    double t2 = t * t, t3 = t2 * t;
+                    x = 0.5 * ((2 * p1.X) + (-p0.X + p2.X) * t
+                        + (2 * p0.X - 5 * p1.X + 4 * p2.X - p3.X) * t2
+                        + (-p0.X + 3 * p1.X - 3 * p2.X + p3.X) * t3);
+                    y = 0.5 * ((2 * p1.Y) + (-p0.Y + p2.Y) * t
+                        + (2 * p0.Y - 5 * p1.Y + 4 * p2.Y - p3.Y) * t2
+                        + (-p0.Y + 3 * p1.Y - 3 * p2.Y + p3.Y) * t3);
+                }
+                var point = new Point((int)Math.Round(x), (int)Math.Round(y));
+                if (point != output[^1]) output.Add(point);
+            }
+        }
+        return output;
     }
 
     private void BeginCapture(bool top)
