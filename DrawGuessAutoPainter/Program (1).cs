@@ -629,7 +629,9 @@ public sealed class MainForm : Form
     {
         // 有动漫语义分区时降低全局最短线长，让眼睛和嘴部的小结构得以保留。
         double scale = Math.Sqrt((double)width * height);
-        double minLength = animePartLabels != null ? 4.5 : Math.Max(6.5, scale * (detailValue >= 70 ? 0.0075 : 0.0095));
+        // 动漫分割会把一根发束的边缘切成很多短碎路径；提高基础长度门槛，
+        // 眼睛/嘴部仍由语义区域规则单独放行。
+        double minLength = animePartLabels != null ? 7.5 : Math.Max(6.5, scale * (detailValue >= 70 ? 0.0075 : 0.0095));
         double tolerance = detailValue >= 75 ? 1.05 : detailValue >= 45 ? 1.25 : 1.45;
 
         var candidates = input
@@ -706,14 +708,24 @@ public sealed class MainForm : Form
         int region = 0;
         for (int i = 1; i < votes.Length; i++) if (votes[i] > votes[region]) region = i;
         double length = PathLength(path);
+        // 过滤短小、锯齿状的发区碎片：优先保留能表达完整发束走向的长曲线。
+        // 眼睛和嘴部继续保留短线，避免牺牲五官辨识度。
+        if (region == 1)
+        {
+            if (length < (detailValue >= 70 ? 13.0 : 16.0)) return false;
+            double minX = path.Min(p => p.X), maxX = path.Max(p => p.X);
+            double minY = path.Min(p => p.Y), maxY = path.Max(p => p.Y);
+            double diagonal = Math.Sqrt((maxX - minX) * (maxX - minX) + (maxY - minY) * (maxY - minY));
+            if (diagonal < 5.0 || length / Math.Max(1.0, diagonal) > 3.8) return false;
+            return true;
+        }
         return region switch
         {
-            1 => length >= (detailValue >= 70 ? 8.0 : 10.0),
             2 => length >= 3.2,
             3 => length >= 3.0,
-            4 or 5 => length >= 5.0,
-            6 => length >= 6.0,
-            _ => length >= 6.0
+            4 or 5 => length >= 5.5,
+            6 => length >= 7.5,
+            _ => length >= 8.0
         };
     }
 
@@ -1771,12 +1783,15 @@ public sealed class MainForm : Form
         double oy = tl.Y + 10 + (ch - strokeHeight * scale) / 2.0;
         // 2K 画布上不必每隔 2~3 屏幕像素注入一个事件；略增采样间距仍能保持顺滑曲线。
         // 关键优化：按小批次发送 SendInput，不再对每一个采样点都执行一次 Task.Delay。
-        int pressSettleMs = selectedSpeed switch { 0 => 6, 1 => 4, 2 => 2, _ => 1 };
-        int strokeGapMs = selectedSpeed switch { 0 => 4, 1 => 2, 2 => 1, _ => 1 };
-        int penUpTransitionMs = selectedSpeed switch { 0 => 5, 1 => 3, 2 => 2, _ => 1 };
-        int moveBatchSize = selectedSpeed switch { 0 => 1, 1 => 2, 2 => 3, _ => 4 };
-        int moveBatchDelayMs = selectedSpeed == 0 ? 2 : 1;
-        double screenSampleSpacing = selectedSpeed switch { 0 => 3.8, 1 => 4.5, 2 => 5.0, _ => 5.5 };
+        // 统一采用逐点节拍发送，避免 SendInput 将一大批点瞬间塞进游戏队列：
+        // 旧版批量大小 2/3/4 会造成开头队列堆积，随后游戏限流，看起来先飞快再变慢。
+        // 每个速度档从第一点到最后一点都使用同一固定节拍。
+        int pressSettleMs = selectedSpeed switch { 0 => 8, 1 => 6, 2 => 4, _ => 3 };
+        int strokeGapMs = selectedSpeed switch { 0 => 7, 1 => 5, 2 => 3, _ => 2 };
+        int penUpTransitionMs = selectedSpeed switch { 0 => 8, 1 => 6, 2 => 4, _ => 3 };
+        int moveBatchSize = 1;
+        int moveBatchDelayMs = selectedSpeed switch { 0 => 8, 1 => 5, 2 => 3, _ => 2 };
+        double screenSampleSpacing = selectedSpeed switch { 0 => 4.0, 1 => 4.8, 2 => 5.4, _ => 6.0 };
 
         cts = new CancellationTokenSource();
         CancellationToken token = cts.Token;
@@ -1841,12 +1856,12 @@ public sealed class MainForm : Form
 
                     // 分组发送中间轨迹点：每组最多 4 点，组间只等待一次并检查热键状态。
                     // 避免几千个点各自 await Task.Delay(1) 后产生累积调度开销，导致越画越慢。
-                    for (int i = 1; i < path.Length; i += moveBatchSize)
+                    for (int i = 1; i < path.Length; i++)
                     {
                         token.ThrowIfCancellationRequested();
                         await CheckPauseAsync(path[i]);
-                        int count = Math.Min(moveBatchSize, path.Length - i);
-                        SendMouseMoves(path, i, count);
+                        // 每次只投递一个位置，再等待固定节拍；不让游戏一次性消费积压的鼠标事件。
+                        SendMouseMoves(path, i, 1);
                         await Task.Delay(moveBatchDelayMs, token);
                     }
 
