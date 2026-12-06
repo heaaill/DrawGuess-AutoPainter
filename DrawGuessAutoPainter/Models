@@ -1,0 +1,6 @@
+DrawGuessAutoPainter/
+├── DrawGuessAutoPainter.csproj
+├── Program.cs
+└── Models/
+    ├── u2net.onnx
+    └── anime.onnx
