@@ -109,6 +109,22 @@ public sealed class MainForm : Form
         SendMouseInput(MOUSE_MOVE | MOUSE_ABSOLUTE | MOUSE_VIRTUALDESK, p.X, p.Y);
     }
 
+    // 将一小组连续轨迹点一次性交给 SendInput，减少每个点单独 P/Invoke 的开销。
+    // 每组仍保持点的先后顺序，调用方会在组与组之间让出时间并检查暂停/停止。
+    private static void SendMouseMoves(Point[] points, int start, int count)
+    {
+        if (count <= 0) return;
+        var inputs = new INPUT[count];
+        for (int i = 0; i < count; i++)
+        {
+            var p = NormalizeScreenPoint(points[start + i].X, points[start + i].Y);
+            inputs[i] = CreateMouseInput(MOUSE_MOVE | MOUSE_ABSOLUTE | MOUSE_VIRTUALDESK, p.X, p.Y);
+        }
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+        if (sent != (uint)inputs.Length)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "SendInput 连续轨迹发送失败");
+    }
+
     private static void SendMouseButton(bool down) => SendMouseInput(down ? MOUSE_DOWN : MOUSE_UP);
 
     private static void TryReleaseMouseButton()
@@ -289,7 +305,7 @@ public sealed class MainForm : Form
         });
         content.Controls.Add(new Label
         {
-            Text = "开始后有 4 秒切回游戏。绘画期间：全局 F8 暂停/继续，F9 紧急停止；也可使用窗口内停止按钮。曲线使用连续 SendInput 轨迹，模型在本机运行，不需要联网。",
+            Text = "开始后有 4 秒切回游戏。绘画期间：全局 F8 暂停/继续，F9 紧急停止；也可使用窗口内停止按钮。曲线使用分组 SendInput 轨迹；默认偏简洁卡通线稿，模型在本机运行，不需要联网。",
             AutoSize = true, MaximumSize = new Size(450, 0), Margin = new Padding(3)
         });
         content.Controls.Add(status);
@@ -489,14 +505,14 @@ public sealed class MainForm : Form
 
     private StrokeResult GenerateStrokes(Bitmap original, string modelFile, int detailValue, int mode)
     {
-        double downscale = Math.Min(1.0, 900.0 / Math.Max(original.Width, original.Height));
+        double downscale = Math.Min(1.0, 800.0 / Math.Max(original.Width, original.Height));
         int w = Math.Max(5, (int)Math.Round(original.Width * downscale));
         int h = Math.Max(5, (int)Math.Round(original.Height * downscale));
         using var work = new Bitmap(w, h, PixelFormat.Format32bppArgb);
         using (Graphics workGraphics = Graphics.FromImage(work))
         {
             workGraphics.Clear(Color.White);
-            workGraphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
+            workGraphics.InterpolationMode = InterpolationMode.Bilinear;
             workGraphics.DrawImage(original, new Rectangle(0, 0, w, h));
         }
 
@@ -521,9 +537,12 @@ public sealed class MainForm : Form
 
             byte[] blurred = GaussianBlurGray(gray, w, h);
             bool[] edge = CannyEdges(blurred, w, h, detailValue);
-            // 第二遍在未模糊灰度图上提取较强的细节边缘；仍受主体掩膜限制，减少背景噪声。
-            bool[] detailEdges = CannyEdges(gray, w, h, Math.Max(20, detailValue - 16));
-            for (int i = 0; i < edge.Length; i++) edge[i] |= detailEdges[i];
+            // 描边模式只提取主体轮廓和主要结构以缩短处理时间；只有混合模式才额外跑细节边缘。
+            if (mode == 2)
+            {
+                bool[] detailEdges = CannyEdges(gray, w, h, Math.Max(28, detailValue - 8));
+                for (int i = 0; i < edge.Length; i++) edge[i] |= detailEdges[i];
+            }
             // 将主体外轮廓并入 Canny 结果，避免主体轮廓因为局部低对比而缺失。
             for (int y = 1; y < h - 1; y++)
             for (int x = 1; x < w - 1; x++)
@@ -586,10 +605,27 @@ public sealed class MainForm : Form
                 .ToList();
         }
 
+        // 卡通速写风格：先删除过短碎线，再用较宽容差压缩曲线点数，并限制总笔画数。
+        // 重点保留长轮廓和主要结构，避免人物/物品被画成密密麻麻的照片描摹。
+        paths = SimplifySketchPaths(paths, w, h, mode);
+
         // C 方案：先按笔画长度分层（大轮廓/主要结构/关键细节/辅助细节），
         // 再在每层内部用最近端点优先安排顺序，并在必要时反转笔画方向。
         paths = OrderStrokesByLayers(paths, w, h);
         return new StrokeResult { Strokes = paths, Width = w, Height = h };
+    }
+
+    private static List<List<Point>> SimplifySketchPaths(List<List<Point>> input, int width, int height, int mode)
+    {
+        double minLength = Math.Max(15.0, Math.Sqrt((double)width * height) * 0.018);
+        int maxStrokes = mode == 2 ? 210 : 155;
+        return input
+            .Where(p => p != null && p.Count >= 3 && PathLength(p) >= minLength)
+            .Select(p => SimplifyPath(p, 2.35))
+            .Where(p => p.Count >= 2 && PathLength(p) >= minLength * 0.9)
+            .OrderByDescending(PathLength)
+            .Take(maxStrokes)
+            .ToList();
     }
 
     private static List<List<Point>> OrderStrokesByLayers(List<List<Point>> input, int width, int height)
@@ -929,7 +965,13 @@ public sealed class MainForm : Form
             if (modelSession == null || !string.Equals(loadedModelPath, modelPath, StringComparison.OrdinalIgnoreCase))
             {
                 modelSession?.Dispose();
-                var options = new SessionOptions { GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL };
+                var options = new SessionOptions
+                {
+                    GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                    ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+                    IntraOpNumThreads = Math.Max(2, Math.Min(Environment.ProcessorCount, 8)),
+                    InterOpNumThreads = 1
+                };
                 modelSession = new InferenceSession(modelPath, options);
                 loadedModelPath = modelPath;
             }
@@ -1558,21 +1600,14 @@ public sealed class MainForm : Form
         double scale = Math.Min(cw / (double)strokeWidth, ch / (double)strokeHeight);
         double ox = tl.X + 10 + (cw - strokeWidth * scale) / 2.0;
         double oy = tl.Y + 10 + (ch - strokeHeight * scale) / 2.0;
-        // 旧版每 2.8 像素就等待一次 3~6ms；Windows 定时器会放大这类等待，
-        // 使数千个小点累计成很长时间。新版先重采样，再减少不必要的逐点等待。
-        double maxMovePixels = selectedSpeed switch
-        {
-            0 => 3.6,  // 慢速保留较密轨迹
-            1 => 4.0,
-            2 => 4.4,
-            _ => 4.8 // 极速仍限制单次移动距离，保留曲线而非只发端点
-        };
-        int pressSettleMs = selectedSpeed switch { 0 => 8, 1 => 5, 2 => 3, _ => 2 };
-        int strokeGapMs = selectedSpeed switch { 0 => 5, 1 => 3, 2 => 2, _ => 2 };
-        int penUpTransitionMs = selectedSpeed switch { 0 => 5, 1 => 4, 2 => 3, _ => 2 };
-        // 提升 Windows 定时器精度后使用 1ms 级节奏，避免 Task.Delay(5) 实际膨胀到约 15ms。
-        int moveEventIntervalMs = selectedSpeed == 0 ? 2 : 1;
-        double screenSampleSpacing = selectedSpeed switch { 0 => 2.5, 1 => 2.9, 2 => 3.3, _ => 3.7 };
+        // 2K 画布上不必每隔 2~3 屏幕像素注入一个事件；略增采样间距仍能保持顺滑曲线。
+        // 关键优化：按小批次发送 SendInput，不再对每一个采样点都执行一次 Task.Delay。
+        int pressSettleMs = selectedSpeed switch { 0 => 6, 1 => 4, 2 => 2, _ => 1 };
+        int strokeGapMs = selectedSpeed switch { 0 => 4, 1 => 2, 2 => 1, _ => 1 };
+        int penUpTransitionMs = selectedSpeed switch { 0 => 5, 1 => 3, 2 => 2, _ => 1 };
+        int moveBatchSize = selectedSpeed switch { 0 => 1, 1 => 2, 2 => 3, _ => 4 };
+        int moveBatchDelayMs = selectedSpeed == 0 ? 2 : 1;
+        double screenSampleSpacing = selectedSpeed switch { 0 => 3.8, 1 => 4.5, 2 => 5.0, _ => 5.5 };
 
         cts = new CancellationTokenSource();
         CancellationToken token = cts.Token;
@@ -1635,29 +1670,15 @@ public sealed class MainForm : Form
                     SetLeftButton(true);
                     await Task.Delay(pressSettleMs, token);
 
-                    Point previous = first;
-                    for (int i = 1; i < path.Length; i++)
+                    // 分组发送中间轨迹点：每组最多 4 点，组间只等待一次并检查热键状态。
+                    // 避免几千个点各自 await Task.Delay(1) 后产生累积调度开销，导致越画越慢。
+                    for (int i = 1; i < path.Length; i += moveBatchSize)
                     {
                         token.ThrowIfCancellationRequested();
-                        Point target = path[i];
-                        double dx = target.X - previous.X;
-                        double dy = target.Y - previous.Y;
-                        double distance = Math.Sqrt(dx * dx + dy * dy);
-                        int steps = Math.Max(1, (int)Math.Ceiling(distance / maxMovePixels));
-
-                        for (int step = 1; step <= steps; step++)
-                        {
-                            token.ThrowIfCancellationRequested();
-                            double t = step / (double)steps;
-                            Point current = new(
-                                (int)Math.Round(previous.X + dx * t),
-                                (int)Math.Round(previous.Y + dy * t));
-                            await CheckPauseAsync(current);
-                            SendMouseMove(current.X, current.Y);
-                            // 每个移动事件都给游戏一个采样窗口，避免只捕获笔画起终点。
-                            await Task.Delay(moveEventIntervalMs, token);
-                        }
-                        previous = target;
+                        await CheckPauseAsync(path[i]);
+                        int count = Math.Min(moveBatchSize, path.Length - i);
+                        SendMouseMoves(path, i, count);
+                        await Task.Delay(moveBatchDelayMs, token);
                     }
 
                     SetLeftButton(false);
