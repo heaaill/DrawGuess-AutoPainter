@@ -251,8 +251,8 @@ public sealed class MainForm : Form
 
         var processingRow = NewRow();
         processingRow.Controls.Add(new Label { Text = "线条提取：", AutoSize = true, Padding = new Padding(0, 7, 0, 0) });
-        processingMode.Items.AddRange(new object[] { "描边模式（照片 / 真人 / 动物）", "单线模式（线稿 / 图标）", "混合模式（AI 主体 + 线稿细节）" });
-        processingMode.SelectedIndex = 0;
+        processingMode.Items.AddRange(new object[] { "描边模式（简洁轮廓）", "单线模式（线稿 / 图标）", "混合模式（日漫推荐：主体 + 内部细节）" });
+        processingMode.SelectedIndex = 2;
         processingMode.SelectedIndexChanged += (_, _) =>
         {
             modelMode.Enabled = processingMode.SelectedIndex != 1;
@@ -305,7 +305,7 @@ public sealed class MainForm : Form
         });
         content.Controls.Add(new Label
         {
-            Text = "开始后有 4 秒切回游戏。绘画期间：全局 F8 暂停/继续，F9 紧急停止；也可使用窗口内停止按钮。曲线使用分组 SendInput 轨迹；默认偏简洁卡通线稿，模型在本机运行，不需要联网。",
+            Text = "开始后有 4 秒切回游戏。绘画期间：全局 F8 暂停/继续，F9 紧急停止；也可使用窗口内停止按钮。曲线使用分组 SendInput 轨迹；默认采用日漫中等细节线稿，模型在本机运行，不需要联网。",
             AutoSize = true, MaximumSize = new Size(450, 0), Margin = new Padding(3)
         });
         content.Controls.Add(status);
@@ -605,9 +605,9 @@ public sealed class MainForm : Form
                 .ToList();
         }
 
-        // 卡通速写风格：先删除过短碎线，再用较宽容差压缩曲线点数，并限制总笔画数。
-        // 重点保留长轮廓和主要结构，避免人物/物品被画成密密麻麻的照片描摹。
-        paths = SimplifySketchPaths(paths, w, h, mode);
+        // 日漫中等细节：保留主体轮廓，同时按空间区域分配内部细节，
+        // 避免旧版“全图只留 155/210 笔”把眼睛、发束和衣褶等短线一并删掉。
+        paths = SimplifySketchPaths(paths, w, h, mode, detailValue);
 
         // C 方案：先按笔画长度分层（大轮廓/主要结构/关键细节/辅助细节），
         // 再在每层内部用最近端点优先安排顺序，并在必要时反转笔画方向。
@@ -615,17 +615,84 @@ public sealed class MainForm : Form
         return new StrokeResult { Strokes = paths, Width = w, Height = h };
     }
 
-    private static List<List<Point>> SimplifySketchPaths(List<List<Point>> input, int width, int height, int mode)
+    private static List<List<Point>> SimplifySketchPaths(List<List<Point>> input, int width, int height, int mode, int detailValue)
     {
-        double minLength = Math.Max(15.0, Math.Sqrt((double)width * height) * 0.018);
-        int maxStrokes = mode == 2 ? 210 : 155;
-        return input
+        // 细节阈值随用户滑块轻微变化，不再用很高的最短线长过滤眼睛、发丝和衣褶。
+        double scale = Math.Sqrt((double)width * height);
+        double minLength = Math.Max(6.5, scale * (detailValue >= 70 ? 0.0075 : 0.0095));
+        double tolerance = detailValue >= 75 ? 1.05 : detailValue >= 45 ? 1.25 : 1.45;
+
+        var candidates = input
             .Where(p => p != null && p.Count >= 3 && PathLength(p) >= minLength)
-            .Select(p => SimplifyPath(p, 2.35))
-            .Where(p => p.Count >= 2 && PathLength(p) >= minLength * 0.9)
-            .OrderByDescending(PathLength)
-            .Take(maxStrokes)
+            .Select(p => SimplifyPath(p, tolerance))
+            .Where(p => p.Count >= 2 && PathLength(p) >= minLength * 0.82)
             .ToList();
+        if (candidates.Count <= 420)
+            return candidates.OrderByDescending(PathLength).ToList();
+
+        // 保底优先保留完整的大轮廓和长结构线；其余名额按 6×6 空间网格分配，
+        // 让主体不同部位都能留下细节，而不是只留下全图最长的几百条线。
+        const int safetyLimit = 420; // 与后续最近端点排序的性能阈值匹配，不是日常的硬性删线目标。
+        int structuralQuota = 150;
+        var selected = candidates.OrderByDescending(PathLength).Take(structuralQuota).ToList();
+        var selectedSet = new HashSet<List<Point>>(selected);
+        var regions = new Dictionary<int, List<List<Point>>>();
+
+        foreach (var path in candidates)
+        {
+            if (selectedSet.Contains(path)) continue;
+            double cx = path.Average(pt => pt.X) / Math.Max(1.0, width - 1.0);
+            double cy = path.Average(pt => pt.Y) / Math.Max(1.0, height - 1.0);
+            int gx = Math.Clamp((int)(cx * 6), 0, 5);
+            int gy = Math.Clamp((int)(cy * 6), 0, 5);
+            int key = gy * 6 + gx;
+            if (!regions.TryGetValue(key, out var bucket)) regions[key] = bucket = new List<List<Point>>();
+            bucket.Add(path);
+        }
+
+        // 每个区域优先保留有一定长度、转折和曲率的笔画；短线不会被一概丢弃。
+        int perRegion = Math.Max(5, (safetyLimit - structuralQuota) / 36);
+        foreach (var bucket in regions.Values)
+        {
+            var ranked = bucket
+                .Select(path => new { Path = path, Score = MangaDetailScore(path) })
+                .OrderByDescending(item => item.Score)
+                .Take(perRegion)
+                .Select(item => item.Path);
+            foreach (var path in ranked)
+            {
+                if (selected.Count >= safetyLimit) break;
+                if (selectedSet.Add(path)) selected.Add(path);
+            }
+            if (selected.Count >= safetyLimit) break;
+        }
+
+        // 网格分配后若仍有空余名额，再从剩余细节中补足，避免主体集中在少数区域时浪费配额。
+        if (selected.Count < safetyLimit)
+        {
+            foreach (var path in candidates.OrderByDescending(MangaDetailScore))
+            {
+                if (selected.Count >= safetyLimit) break;
+                if (selectedSet.Add(path)) selected.Add(path);
+            }
+        }
+        return selected.OrderByDescending(PathLength).ToList();
+    }
+
+    private static double MangaDetailScore(List<Point> path)
+    {
+        double length = PathLength(path);
+        double turning = 0;
+        for (int i = 1; i < path.Count - 1; i++)
+        {
+            double ax = path[i].X - path[i - 1].X, ay = path[i].Y - path[i - 1].Y;
+            double bx = path[i + 1].X - path[i].X, by = path[i + 1].Y - path[i].Y;
+            double al = Math.Sqrt(ax * ax + ay * ay), bl = Math.Sqrt(bx * bx + by * by);
+            if (al > 0.001 && bl > 0.001)
+                turning += 1.0 - Math.Clamp((ax * bx + ay * by) / (al * bl), -1.0, 1.0);
+        }
+        // 长度保证结构线优先，转折度让眼角、发束、衣褶等短而有形的线条也能留下。
+        return Math.Log(1.0 + length) * 2.0 + Math.Sqrt(turning) * 1.8 + Math.Min(path.Count, 80) * 0.012;
     }
 
     private static List<List<Point>> OrderStrokesByLayers(List<List<Point>> input, int width, int height)
