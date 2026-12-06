@@ -605,6 +605,14 @@ public sealed class MainForm : Form
         }
         else
         {
+            // 单线模式若使用动漫模型，也启用动漫部位分割；仅用于识别头发主发束，
+            // 不改变单线模式原有的脸部、五官、身体线条提取方式。
+            if (modelFile.Equals("anime.onnx", StringComparison.OrdinalIgnoreCase))
+            {
+                try { animePartLabels = RunAnimePartSegmentation(work); }
+                catch { animePartLabels = null; }
+            }
+
             // 单线模式：Otsu 自动阈值 + 连通域清理 + Zhang-Suen 骨架化。
             int threshold = CalculateOtsuThreshold(gray);
             bool[] binary = new bool[w * h];
@@ -645,7 +653,7 @@ public sealed class MainForm : Form
 
         var candidates = input
             .Where(p => p != null && p.Count >= 3 && PathLength(p) >= minLength &&
-                (animePartLabels == null || KeepAnimeRegionStroke(p, animePartLabels, width, height, detailValue)))
+                (animePartLabels == null || KeepAnimeRegionStroke(p, animePartLabels, width, height, detailValue, hairOnly: mode == 1)))
             .Select(p => SmoothCurvePath(SimplifyPath(p, tolerance)))
             .Where(p => p.Count >= 2 && PathLength(p) >= minLength * 0.82)
             .ToList();
@@ -703,7 +711,7 @@ public sealed class MainForm : Form
 
     // 7 类标签：0 背景、1 头发、2 眼睛、3 嘴部、4 脸部、5 皮肤、6 衣服。
     // 发区压制短碎边缘，眼睛/嘴部保留更短的线，衣服只保留主要结构线。
-    private static bool KeepAnimeRegionStroke(List<Point> path, byte[] labels, int width, int height, int detailValue)
+    private static bool KeepAnimeRegionStroke(List<Point> path, byte[] labels, int width, int height, int detailValue, bool hairOnly = false)
     {
         int[] votes = new int[7];
         int stride = Math.Max(1, path.Count / 24);
@@ -717,6 +725,8 @@ public sealed class MainForm : Form
         int region = 0;
         for (int i = 1; i < votes.Length; i++) if (votes[i] > votes[region]) region = i;
         double length = PathLength(path);
+        // 单线模式只对头发做额外筛选；其他部位完全沿用原来的提取结果。
+        if (hairOnly && region != 1) return true;
         // 过滤短小、锯齿状的发区碎片：优先保留能表达完整发束走向的长曲线。
         // 眼睛和嘴部继续保留短线，避免牺牲五官辨识度。
         // 标签 0 是背景：绝不把背景边缘当作绘画内容。
