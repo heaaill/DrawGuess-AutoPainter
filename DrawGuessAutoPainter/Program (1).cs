@@ -25,15 +25,83 @@ internal static class Program
 public sealed class MainForm : Form
 {
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT p);
-    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT
+    {
+        public uint type;
+        public InputUnion U;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion
+    {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT
+    {
+        public int dx, dy;
+        public uint mouseData, dwFlags, time;
+        public UIntPtr dwExtraInfo;
+    }
     [DllImport("user32.dll", SetLastError = true)] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint vk);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X, Y; }
 
+    // 通过 SendInput 注入真正的鼠标输入事件。绝对坐标按虚拟桌面归一化，兼容多显示器。
+    private static void SendMouseInput(uint flags, int x = 0, int y = 0)
+    {
+        var input = new INPUT
+        {
+            type = INPUT_MOUSE,
+            U = new InputUnion
+            {
+                mi = new MOUSEINPUT
+                {
+                    dx = x, dy = y, mouseData = 0, dwFlags = flags,
+                    time = 0, dwExtraInfo = UIntPtr.Zero
+                }
+            }
+        };
+
+        uint sent = SendInput(1, new[] { input }, Marshal.SizeOf<INPUT>());
+        if (sent != 1)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "SendInput 鼠标事件发送失败");
+    }
+
+    private static void SendMouseMove(int screenX, int screenY)
+    {
+        int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int width = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int height = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        int normalizedX = width <= 1 ? 0 : (int)Math.Round((screenX - left) * 65535.0 / (width - 1));
+        int normalizedY = height <= 1 ? 0 : (int)Math.Round((screenY - top) * 65535.0 / (height - 1));
+        normalizedX = Math.Clamp(normalizedX, 0, 65535);
+        normalizedY = Math.Clamp(normalizedY, 0, 65535);
+        SendMouseInput(MOUSE_MOVE | MOUSE_ABSOLUTE | MOUSE_VIRTUALDESK, normalizedX, normalizedY);
+    }
+
+    private static void SendMouseButton(bool down) => SendMouseInput(down ? MOUSE_DOWN : MOUSE_UP);
+
+    private static void TryReleaseMouseButton()
+    {
+        try { SendMouseButton(false); }
+        catch { /* 停止/关闭阶段尽最大努力释放，不让输入注入异常再次阻断退出 */ }
+    }
+
+    private const uint INPUT_MOUSE = 0;
+    private const uint MOUSE_MOVE = 0x0001;
     private const uint MOUSE_DOWN = 0x0002, MOUSE_UP = 0x0004;
+    private const uint MOUSE_ABSOLUTE = 0x8000, MOUSE_VIRTUALDESK = 0x4000;
+    private const int SM_XVIRTUALSCREEN = 76, SM_YVIRTUALSCREEN = 77;
+    private const int SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79;
     private const int WM_HOTKEY = 0x0312, HOTKEY_F8 = 1, HOTKEY_F9 = 2;
     private const uint VK_F8 = 0x77, VK_F9 = 0x78;
     private const uint MOD_NOREPEAT = 0x4000;
@@ -142,11 +210,11 @@ public sealed class MainForm : Form
 
         var processingRow = NewRow();
         processingRow.Controls.Add(new Label { Text = "线条提取：", AutoSize = true, Padding = new Padding(0, 7, 0, 0) });
-        processingMode.Items.AddRange(new object[] { "描边模式（照片 / 真人 / 动物）", "单线模式（线稿 / 图标）" });
+        processingMode.Items.AddRange(new object[] { "描边模式（照片 / 真人 / 动物）", "单线模式（线稿 / 图标）", "混合模式（AI 主体 + 线稿细节）" });
         processingMode.SelectedIndex = 0;
         processingMode.SelectedIndexChanged += (_, _) =>
         {
-            modelMode.Enabled = processingMode.SelectedIndex == 0;
+            modelMode.Enabled = processingMode.SelectedIndex != 1;
             ScheduleGenerate();
         };
         processingRow.Controls.Add(processingMode);
@@ -318,9 +386,12 @@ public sealed class MainForm : Form
         string modelFile = modelMode.SelectedIndex == 1 ? "anime.onnx" : "u2net.onnx";
         int detailValue = detail.Value;
         int mode = processingMode.SelectedIndex;
-        status.Text = mode == 0
-            ? $"状态：描边模式，正在运行主体识别和 Canny 边缘提取（{modelFile}）…"
-            : "状态：单线模式，正在执行 Otsu 二值化和骨架提取…";
+        status.Text = mode switch
+        {
+            0 => $"状态：描边模式，正在运行主体识别和边缘提取（{modelFile}）…",
+            1 => "状态：单线模式，正在执行 Otsu 二值化和骨架提取…",
+            _ => $"状态：混合模式，正在提取 AI 主体和内部线稿（{modelFile}）…"
+        };
         try
         {
             var result = await Task.Run(() => GenerateStrokes(snapshot, modelFile, detailValue, mode));
@@ -351,7 +422,7 @@ public sealed class MainForm : Form
 
     private StrokeResult GenerateStrokes(Bitmap original, string modelFile, int detailValue, int mode)
     {
-        double downscale = Math.Min(1.0, 1200.0 / Math.Max(original.Width, original.Height));
+        double downscale = Math.Min(1.0, 1000.0 / Math.Max(original.Width, original.Height));
         int w = Math.Max(5, (int)Math.Round(original.Width * downscale));
         int h = Math.Max(5, (int)Math.Round(original.Height * downscale));
         using var work = new Bitmap(w, h, PixelFormat.Format32bppArgb);
@@ -363,10 +434,12 @@ public sealed class MainForm : Form
         }
 
         byte[] gray = ReadGray(work);
+        // 黑白/低饱和图片缺少色彩线索，先按灰度直方图拉开有效对比度，保留原图几何结构。
+        if (IsMostlyGrayscale(work)) gray = StretchGrayContrast(gray);
         List<List<Point>> paths;
-        if (mode == 0)
+        if (mode == 0 || mode == 2)
         {
-            // 描边模式：AI 主体掩膜限制照片边缘范围，Canny 保留主要结构边缘。
+            // 描边/混合模式：AI 主体掩膜限制照片边缘范围，Canny 保留主要结构边缘。
             float[] mask = RunSegmentation(work, modelFile);
             float[] softenedMask = SmoothMask(mask, w, h);
             bool[] foreground = new bool[w * h];
@@ -403,8 +476,27 @@ public sealed class MainForm : Form
                 .Select(p => SimplifyPath(p, detailValue >= 75 ? 1.35 : 1.8))
                 .Select(SmoothCurvePath)
                 .Where(p => p.Count >= 2)
-                .OrderByDescending(PathLength)
                 .ToList();
+
+            // 混合模式额外提取主体内部的单线结构（眼睛、嘴部、衣褶、动物纹理等），
+            // 但严格限制在 AI 前景内，避免把整张背景转成杂乱线条。
+            if (mode == 2)
+            {
+                int threshold = CalculateOtsuThreshold(gray);
+                bool[] innerLines = new bool[w * h];
+                for (int i = 0; i < innerLines.Length; i++)
+                    innerLines[i] = foreground[i] && gray[i] < threshold;
+                RemoveTinyComponents(innerLines, w, h, Math.Max(4, 8 - detailValue / 22));
+                RemoveSolidBlobs(innerLines, w, h, Math.Max(160, (w * h) / 100));
+                ThinBinaryImage(innerLines, w, h);
+                RemoveTinyComponents(innerLines, w, h, Math.Max(4, 7 - detailValue / 28));
+                var innerPaths = TraceGraphPaths(innerLines, w, h)
+                    .Where(p => p.Count >= 4 && PathLength(p) >= Math.Max(7, 9 - detailValue * 0.02))
+                    .Select(p => SimplifyPath(p, 1.35))
+                    .Select(SmoothCurvePath)
+                    .Where(p => p.Count >= 2);
+                paths.AddRange(innerPaths);
+            }
         }
         else
         {
@@ -494,6 +586,37 @@ public sealed class MainForm : Form
     {
         double dx = a.X - b.X, dy = a.Y - b.Y;
         return dx * dx + dy * dy;
+    }
+
+    private static bool IsMostlyGrayscale(Bitmap bitmap)
+    {
+        int samples = 0, graySamples = 0;
+        int stepX = Math.Max(1, bitmap.Width / 48), stepY = Math.Max(1, bitmap.Height / 48);
+        for (int y = 0; y < bitmap.Height; y += stepY)
+        for (int x = 0; x < bitmap.Width; x += stepX)
+        {
+            Color c = bitmap.GetPixel(x, y);
+            if (Math.Abs(c.R - c.G) <= 10 && Math.Abs(c.G - c.B) <= 10) graySamples++;
+            samples++;
+        }
+        return samples > 0 && graySamples >= samples * 0.88;
+    }
+
+    private static byte[] StretchGrayContrast(byte[] gray)
+    {
+        int[] histogram = new int[256];
+        foreach (byte value in gray) histogram[value]++;
+        int count = gray.Length;
+        int lowTarget = Math.Max(1, count / 100), highTarget = Math.Max(1, count - count / 100);
+        int cumulative = 0, low = 0, high = 255;
+        for (int i = 0; i < 256; i++) { cumulative += histogram[i]; if (cumulative >= lowTarget) { low = i; break; } }
+        cumulative = 0;
+        for (int i = 0; i < 256; i++) { cumulative += histogram[i]; if (cumulative >= highTarget) { high = i; break; } }
+        if (high - low < 24) return gray;
+        byte[] enhanced = new byte[gray.Length];
+        float scale = 255f / (high - low);
+        for (int i = 0; i < gray.Length; i++) enhanced[i] = (byte)Math.Clamp((int)Math.Round((gray[i] - low) * scale), 0, 255);
+        return enhanced;
     }
 
     private static byte[] GaussianBlurGray(byte[] gray, int width, int height)
@@ -1279,7 +1402,7 @@ public sealed class MainForm : Form
         var current = cts;
         if (current == null)
         {
-            mouse_event(MOUSE_UP, 0, 0, 0, UIntPtr.Zero);
+            TryReleaseMouseButton();
             return;
         }
 
@@ -1291,7 +1414,7 @@ public sealed class MainForm : Form
         catch (ObjectDisposedException) { }
 
         // 立即抬笔；绘画任务的 finally 还会再次释放左键。
-        mouse_event(MOUSE_UP, 0, 0, 0, UIntPtr.Zero);
+        TryReleaseMouseButton();
         paused = false;
         if (!IsDisposed && IsHandleCreated)
             status.Text = "状态：正在停止…";
@@ -1345,7 +1468,8 @@ public sealed class MainForm : Form
         int selectedSpeed = speed.SelectedIndex;
         // strokes 已按预览顺序排序；实际绘制直接使用同一顺序，不再二次排序。
         var paths = strokes.Where(s => s != null && s.Count >= 2)
-            .Select(s => ResamplePath(s, selectedSpeed switch { 0 => 2.8, 1 => 4.5, 2 => 6.5, _ => 8.5 }).ToArray())
+            // 极速也保留足够密的曲线采样点，不能把整条曲线压缩成起点到终点的直线段。
+            .Select(s => ResamplePath(s, selectedSpeed switch { 0 => 2.2, 1 => 2.4, 2 => 2.7, _ => 3.0 }).ToArray())
             .Where(s => s.Length >= 2).ToArray();
         if (paths.Length == 0)
         {
@@ -1370,13 +1494,16 @@ public sealed class MainForm : Form
         // 使数千个小点累计成很长时间。新版先重采样，再减少不必要的逐点等待。
         double maxMovePixels = selectedSpeed switch
         {
-            0 => 5.0,  // 慢速：保留较密的轨迹
-            1 => 9.0,
-            2 => 14.0,
-            _ => 20.0 // 极速：显著减少 SetCursorPos 调用次数
+            0 => 2.8,  // 细密跟随曲线
+            1 => 3.0,
+            2 => 3.3,
+            _ => 3.6 // 极速仍限制单次移动距离，避免折线化
         };
         int pressSettleMs = selectedSpeed switch { 0 => 14, 1 => 8, 2 => 5, _ => 3 };
         int strokeGapMs = selectedSpeed switch { 0 => 10, 1 => 5, 2 => 2, _ => 0 };
+        // 游戏通过轮询鼠标输入采样轨迹；每个 SendInput 移动事件之间留出短间隔，
+        // 极速档也不能把整段路径一次性塞入，否则游戏可能只识别到起点和终点。
+        int moveEventIntervalMs = selectedSpeed switch { 0 => 8, 1 => 6, 2 => 5, _ => 5 };
 
         cts = new CancellationTokenSource();
         CancellationToken token = cts.Token;
@@ -1389,7 +1516,7 @@ public sealed class MainForm : Form
         void SetLeftButton(bool down)
         {
             if (down == leftButtonDown) return;
-            mouse_event(down ? MOUSE_DOWN : MOUSE_UP, 0, 0, 0, UIntPtr.Zero);
+            SendMouseButton(down);
             leftButtonDown = down;
         }
 
@@ -1401,7 +1528,7 @@ public sealed class MainForm : Form
                 SetLeftButton(false);
                 pauseGate.Wait(token);
                 token.ThrowIfCancellationRequested();
-                SetCursorPos(resumePosition.X, resumePosition.Y);
+                SendMouseMove(resumePosition.X, resumePosition.Y);
                 await Task.Delay(pressSettleMs, token);
                 SetLeftButton(true);
                 await Task.Delay(pressSettleMs, token);
@@ -1413,8 +1540,6 @@ public sealed class MainForm : Form
             await Task.Run(async () =>
             {
                 await Task.Delay(4000, token);
-                int movementCounter = 0;
-                int yieldEvery = selectedSpeed switch { 0 => 2, 1 => 4, 2 => 6, _ => 8 };
                 foreach (var path in paths)
                 {
                     token.ThrowIfCancellationRequested();
@@ -1425,7 +1550,7 @@ public sealed class MainForm : Form
                         (int)Math.Round(ox + path[0].X * scale),
                         (int)Math.Round(oy + path[0].Y * scale));
                     SetLeftButton(false);
-                    SetCursorPos(first.X, first.Y);
+                    SendMouseMove(first.X, first.Y);
                     await Task.Delay(pressSettleMs, token);
                     SetLeftButton(true);
                     await Task.Delay(pressSettleMs, token);
@@ -1450,11 +1575,9 @@ public sealed class MainForm : Form
                                 (int)Math.Round(previous.X + dx * t),
                                 (int)Math.Round(previous.Y + dy * t));
                             await CheckPauseAsync(current);
-                            SetCursorPos(current.X, current.Y);
-                            // 分批让游戏有机会采样鼠标位置：正常/快速/极速分别每 4/6/8 点
-                            // 让出一次，而不是旧版每 2 点等待一次，避免大量定时器开销。
-                            if (++movementCounter % yieldEvery == 0)
-                                await Task.Delay(1, token);
+                            SendMouseMove(current.X, current.Y);
+                            // 每个移动事件都给游戏一个采样窗口，避免只捕获笔画起终点。
+                            await Task.Delay(moveEventIntervalMs, token);
                         }
                         previous = target;
                     }
@@ -1477,8 +1600,8 @@ public sealed class MainForm : Form
         finally
         {
             try { SetLeftButton(false); }
-            catch { mouse_event(MOUSE_UP, 0, 0, 0, UIntPtr.Zero); }
-            mouse_event(MOUSE_UP, 0, 0, 0, UIntPtr.Zero);
+            catch { TryReleaseMouseButton(); }
+            TryReleaseMouseButton();
 
             if (!IsDisposed && !Disposing)
             {
