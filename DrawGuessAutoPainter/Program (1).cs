@@ -202,6 +202,8 @@ public sealed class MainForm : Form
     private CancellationTokenSource? cts;
     private InferenceSession? modelSession;
     private string? loadedModelPath;
+    private InferenceSession? animePartsSession;
+    private string? loadedAnimePartsPath;
     private int generationVersion;
 
     public MainForm()
@@ -337,7 +339,7 @@ public sealed class MainForm : Form
             source?.Dispose();
             sourcePreview.Image?.Dispose();
             linePreview.Image?.Dispose();
-            lock (sessionLock) { modelSession?.Dispose(); modelSession = null; }
+            lock (sessionLock) { modelSession?.Dispose(); modelSession = null; animePartsSession?.Dispose(); animePartsSession = null; }
             pauseGate.Dispose();
         };
     }
@@ -519,11 +521,19 @@ public sealed class MainForm : Form
         byte[] gray = ReadGray(work);
         // 黑白/低饱和图片缺少色彩线索，先按灰度直方图拉开有效对比度，保留原图几何结构。
         if (IsMostlyGrayscale(work)) gray = StretchGrayContrast(gray);
+        byte[]? animePartLabels = null;
         List<List<Point>> paths;
         if (mode == 0 || mode == 2)
         {
             // 描边/混合模式：AI 主体掩膜限制照片边缘范围，Canny 保留主要结构边缘。
             float[] mask = RunSegmentation(work, modelFile);
+            // 动漫模式额外运行 7 类语义分割：头发、眼睛、嘴部、脸部、皮肤、衣服。
+            // 模型异常时不影响原有主体分割流程，自动回退到原版边缘识别。
+            if (modelFile.Equals("anime.onnx", StringComparison.OrdinalIgnoreCase))
+            {
+                try { animePartLabels = RunAnimePartSegmentation(work); }
+                catch { animePartLabels = null; }
+            }
             float[] softenedMask = SmoothMask(mask, w, h);
             bool[] foreground = new bool[w * h];
             // 细节滑块只适度放宽主体边界，避免高细节时把背景也大量纳入前景。
@@ -607,7 +617,7 @@ public sealed class MainForm : Form
 
         // 日漫中等细节：保留主体轮廓，同时按空间区域分配内部细节，
         // 避免旧版“全图只留 155/210 笔”把眼睛、发束和衣褶等短线一并删掉。
-        paths = SimplifySketchPaths(paths, w, h, mode, detailValue);
+        paths = SimplifySketchPaths(paths, w, h, mode, detailValue, animePartLabels);
 
         // C 方案：先按笔画长度分层（大轮廓/主要结构/关键细节/辅助细节），
         // 再在每层内部用最近端点优先安排顺序，并在必要时反转笔画方向。
@@ -615,15 +625,16 @@ public sealed class MainForm : Form
         return new StrokeResult { Strokes = paths, Width = w, Height = h };
     }
 
-    private static List<List<Point>> SimplifySketchPaths(List<List<Point>> input, int width, int height, int mode, int detailValue)
+    private static List<List<Point>> SimplifySketchPaths(List<List<Point>> input, int width, int height, int mode, int detailValue, byte[]? animePartLabels = null)
     {
-        // 细节阈值随用户滑块轻微变化，不再用很高的最短线长过滤眼睛、发丝和衣褶。
+        // 有动漫语义分区时降低全局最短线长，让眼睛和嘴部的小结构得以保留。
         double scale = Math.Sqrt((double)width * height);
-        double minLength = Math.Max(6.5, scale * (detailValue >= 70 ? 0.0075 : 0.0095));
+        double minLength = animePartLabels != null ? 4.5 : Math.Max(6.5, scale * (detailValue >= 70 ? 0.0075 : 0.0095));
         double tolerance = detailValue >= 75 ? 1.05 : detailValue >= 45 ? 1.25 : 1.45;
 
         var candidates = input
-            .Where(p => p != null && p.Count >= 3 && PathLength(p) >= minLength)
+            .Where(p => p != null && p.Count >= 3 && PathLength(p) >= minLength &&
+                (animePartLabels == null || KeepAnimeRegionStroke(p, animePartLabels, width, height, detailValue)))
             .Select(p => SimplifyPath(p, tolerance))
             .Where(p => p.Count >= 2 && PathLength(p) >= minLength * 0.82)
             .ToList();
@@ -677,6 +688,33 @@ public sealed class MainForm : Form
             }
         }
         return selected.OrderByDescending(PathLength).ToList();
+    }
+
+    // 7 类标签：0 背景、1 头发、2 眼睛、3 嘴部、4 脸部、5 皮肤、6 衣服。
+    // 发区压制短碎边缘，眼睛/嘴部保留更短的线，衣服只保留主要结构线。
+    private static bool KeepAnimeRegionStroke(List<Point> path, byte[] labels, int width, int height, int detailValue)
+    {
+        int[] votes = new int[7];
+        int stride = Math.Max(1, path.Count / 24);
+        for (int i = 0; i < path.Count; i += stride)
+        {
+            Point p = path[i];
+            if (p.X < 0 || p.Y < 0 || p.X >= width || p.Y >= height) continue;
+            byte label = labels[p.Y * width + p.X];
+            if (label < votes.Length) votes[label]++;
+        }
+        int region = 0;
+        for (int i = 1; i < votes.Length; i++) if (votes[i] > votes[region]) region = i;
+        double length = PathLength(path);
+        return region switch
+        {
+            1 => length >= (detailValue >= 70 ? 8.0 : 10.0),
+            2 => length >= 3.2,
+            3 => length >= 3.0,
+            4 or 5 => length >= 5.0,
+            6 => length >= 6.0,
+            _ => length >= 6.0
+        };
     }
 
     private static double MangaDetailScore(List<Point> path)
@@ -1019,6 +1057,70 @@ public sealed class MainForm : Form
                 if (!visited.Contains(Key(i, next))) Walk(i, next);
         }
         return result;
+    }
+
+    private byte[] RunAnimePartSegmentation(Bitmap image)
+    {
+        string modelPath = Path.Combine(AppContext.BaseDirectory, "Models", "face_unet.onnx");
+        if (!File.Exists(modelPath)) throw new FileNotFoundException("找不到动漫五官分区模型 face_unet.onnx。", modelPath);
+        const int size = 512;
+        lock (sessionLock)
+        {
+            if (animePartsSession == null || !string.Equals(loadedAnimePartsPath, modelPath, StringComparison.OrdinalIgnoreCase))
+            {
+                animePartsSession?.Dispose();
+                var options = new SessionOptions
+                {
+                    GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                    ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+                    IntraOpNumThreads = Math.Max(2, Math.Min(Environment.ProcessorCount, 6)),
+                    InterOpNumThreads = 1
+                };
+                animePartsSession = new InferenceSession(modelPath, options);
+                loadedAnimePartsPath = modelPath;
+            }
+            // 保持原图比例并居中补边，避免宽屏/竖图中的脸部被拉伸。模型输入为 RGB [0,1]。
+            float scale = Math.Min(size / (float)image.Width, size / (float)image.Height);
+            int rw = Math.Max(1, (int)Math.Round(image.Width * scale));
+            int rh = Math.Max(1, (int)Math.Round(image.Height * scale));
+            int ox = (size - rw) / 2, oy = (size - rh) / 2;
+            using var inputBitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(inputBitmap))
+            {
+                g.Clear(Color.Black);
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.DrawImage(image, new Rectangle(ox, oy, rw, rh));
+            }
+            float[] inputData = BuildInputTensor(inputBitmap, size, true);
+            string inputName = animePartsSession.InputMetadata.Keys.First();
+            var tensor = new DenseTensor<float>(inputData, new[] { 1, 3, size, size });
+            var input = NamedOnnxValue.CreateFromTensor(inputName, tensor);
+            using IDisposableReadOnlyCollection<DisposableNamedOnnxValue> outputs = animePartsSession.Run(new[] { input });
+            var output = outputs.First().AsTensor<float>();
+            int[] dims = output.Dimensions.ToArray();
+            if (dims.Length != 4 || dims[1] != 7) throw new InvalidDataException("动漫五官模型输出形状不正确，预期 [1,7,H,W]。");
+            int outH = dims[2], outW = dims[3];
+            float[] raw = output.ToArray();
+            int plane = outH * outW;
+            byte[] labels = new byte[image.Width * image.Height];
+            for (int y = 0; y < image.Height; y++)
+            for (int x = 0; x < image.Width; x++)
+            {
+                float mx = (ox + (x + 0.5f) * scale) * outW / size;
+                float my = (oy + (y + 0.5f) * scale) * outH / size;
+                int px = Math.Clamp((int)Math.Round(mx), 0, outW - 1);
+                int py = Math.Clamp((int)Math.Round(my), 0, outH - 1);
+                int index = py * outW + px;
+                int best = 0; float bestValue = raw[index];
+                for (int c = 1; c < 7; c++)
+                {
+                    float value = raw[c * plane + index];
+                    if (value > bestValue) { bestValue = value; best = c; }
+                }
+                labels[y * image.Width + x] = (byte)best;
+            }
+            return labels;
+        }
     }
 
     private float[] RunSegmentation(Bitmap image, string modelFile)
