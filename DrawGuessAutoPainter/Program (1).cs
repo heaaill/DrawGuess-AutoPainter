@@ -1,17 +1,21 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.ML.OnnxRuntime;
+using Microsoft.ML.OnnxRuntime.Tensors;
 
 internal static class Program
 {
     [STAThread]
-    static void Main()
+    private static void Main()
     {
         ApplicationConfiguration.Initialize();
         Application.Run(new MainForm());
@@ -33,97 +37,108 @@ public sealed class MainForm : Form
     private const int WM_HOTKEY = 0x0312, HOTKEY_F8 = 1, HOTKEY_F9 = 2;
     private const uint VK_F8 = 0x77, VK_F9 = 0x78;
 
-    private readonly PictureBox preview = new()
+    private readonly PictureBox sourcePreview = new()
     {
-        Width = 340, Height = 205, SizeMode = PictureBoxSizeMode.Zoom,
+        Width = 340, Height = 190, SizeMode = PictureBoxSizeMode.Zoom,
+        BorderStyle = BorderStyle.FixedSingle, BackColor = Color.White,
+        Margin = new Padding(3, 5, 3, 5)
+    };
+    private readonly PictureBox linePreview = new()
+    {
+        Width = 340, Height = 190, SizeMode = PictureBoxSizeMode.Zoom,
         BorderStyle = BorderStyle.FixedSingle, BackColor = Color.White,
         Margin = new Padding(3, 5, 3, 8)
     };
     private readonly Label fileLabel = new()
     {
-        AutoSize = true, Text = "尚未选择图片",
-        MaximumSize = new Size(420, 0)
+        AutoSize = true, Text = "尚未选择图片", MaximumSize = new Size(420, 0)
     };
     private readonly Label status = new()
     {
-        AutoSize = true, Text = "状态：等待操作",
-        MaximumSize = new Size(440, 0), Margin = new Padding(3, 8, 3, 12)
+        AutoSize = true, Text = "状态：等待操作", MaximumSize = new Size(440, 0),
+        Margin = new Padding(3, 8, 3, 12)
     };
     private readonly TrackBar detail = new()
     {
-        Minimum = 20, Maximum = 95, Value = 55,
-        TickFrequency = 15, Width = 240
+        Minimum = 20, Maximum = 95, Value = 55, TickFrequency = 15, Width = 240
     };
     private readonly ComboBox speed = new()
     {
         DropDownStyle = ComboBoxStyle.DropDownList, Width = 110
     };
+    private readonly ComboBox modelMode = new()
+    {
+        DropDownStyle = ComboBoxStyle.DropDownList, Width = 220
+    };
     private readonly System.Windows.Forms.Timer captureTimer = new() { Interval = 3500 };
+    private readonly System.Windows.Forms.Timer generateTimer = new() { Interval = 450 };
     private readonly ManualResetEventSlim pauseGate = new(true);
+    private readonly object sessionLock = new();
 
     private Bitmap? source;
     private List<List<Point>> strokes = new();
+    private int strokeWidth, strokeHeight;
     private Point? topLeft, bottomRight;
     private bool captureTop, paused, hotkeysRegistered;
     private CancellationTokenSource? cts;
+    private InferenceSession? modelSession;
+    private string? loadedModelPath;
+    private int generationVersion;
 
     public MainForm()
     {
-        Text = "Draw & Guess 自动绘画器";
+        Text = "Draw & Guess 自动绘画器（本地 AI 版）";
         StartPosition = FormStartPosition.CenterScreen;
-        Width = 570;
-        Height = 650;
-        MinimumSize = new Size(430, 420);
+        Width = 590;
+        Height = 850;
+        MinimumSize = new Size(455, 520);
         AutoScaleMode = AutoScaleMode.Font;
 
-        // Panel 自带纵向滚动条；内容超出窗口时可以滚动到底部。
-        var scrollPanel = new Panel
-        {
-            Dock = DockStyle.Fill,
-            AutoScroll = true,
-            Padding = new Padding(12)
-        };
+        var scrollPanel = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(12) };
         Controls.Add(scrollPanel);
-
         var content = new FlowLayoutPanel
         {
-            FlowDirection = FlowDirection.TopDown,
-            WrapContents = false,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Location = new Point(0, 0),
-            Margin = Padding.Empty,
-            Padding = new Padding(2)
+            FlowDirection = FlowDirection.TopDown, WrapContents = false,
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Location = new Point(0, 0), Margin = Padding.Empty, Padding = new Padding(2)
         };
         scrollPanel.Controls.Add(content);
 
         content.Controls.Add(new Label
         {
-            Text = "Draw & Guess 自动绘画器",
-            Font = new Font("Microsoft YaHei UI", 15, FontStyle.Bold),
-            AutoSize = true,
-            Margin = new Padding(3, 3, 3, 5)
+            Text = "Draw & Guess 自动绘画器", Font = new Font("Microsoft YaHei UI", 15, FontStyle.Bold),
+            AutoSize = true, Margin = new Padding(3, 3, 3, 5)
         });
         content.Controls.Add(new Label
         {
-            Text = "上传图片 → 提取轮廓 → 校准画布 → 模拟鼠标绘画",
-            AutoSize = true,
-            Margin = new Padding(3, 0, 3, 8)
+            Text = "本地 AI 分割主体 → 提取轮廓线稿 → 预览 → 模拟鼠标绘画",
+            AutoSize = true, Margin = new Padding(3, 0, 3, 8)
         });
 
         var row1 = NewRow();
         var openButton = new Button { Text = "选择图片", AutoSize = true };
-        openButton.Click += (_, _) => LoadImage();
+        openButton.Click += async (_, _) => await LoadImageAsync();
         row1.Controls.Add(openButton);
         row1.Controls.Add(fileLabel);
         content.Controls.Add(row1);
 
-        content.Controls.Add(preview);
+        var modelRow = NewRow();
+        modelRow.Controls.Add(new Label { Text = "识别模型：", AutoSize = true, Padding = new Padding(0, 7, 0, 0) });
+        modelMode.Items.AddRange(new object[] { "照片 / 真人 / 动物（U²-Net）", "动漫 / 卡通（IS-Net Anime）" });
+        modelMode.SelectedIndex = 0;
+        modelMode.SelectedIndexChanged += (_, _) => ScheduleGenerate();
+        modelRow.Controls.Add(modelMode);
+        content.Controls.Add(modelRow);
+
+        content.Controls.Add(new Label { Text = "原图预览：", AutoSize = true, Margin = new Padding(3, 6, 3, 0) });
+        content.Controls.Add(sourcePreview);
+        content.Controls.Add(new Label { Text = "预期绘画效果（与实际绘制使用同一套路径）：", AutoSize = true, Margin = new Padding(3, 4, 3, 0) });
+        content.Controls.Add(linePreview);
 
         var row2 = NewRow();
         row2.Controls.Add(new Label { Text = "细节程度：", AutoSize = true, Padding = new Padding(0, 8, 0, 0) });
         row2.Controls.Add(detail);
-        detail.ValueChanged += (_, _) => Generate();
+        detail.ValueChanged += (_, _) => ScheduleGenerate();
         content.Controls.Add(row2);
 
         var row3 = NewRow();
@@ -158,32 +173,32 @@ public sealed class MainForm : Form
         });
         content.Controls.Add(new Label
         {
-            Text = "开始后有 4 秒切回游戏。绘画期间：F8 暂停/继续，F9 紧急停止。",
-            AutoSize = true, MaximumSize = new Size(440, 0),
-            Margin = new Padding(3)
+            Text = "开始后有 4 秒切回游戏。绘画期间：F8 暂停/继续，F9 紧急停止。模型在本机运行，不需要联网。",
+            AutoSize = true, MaximumSize = new Size(450, 0), Margin = new Padding(3)
         });
         content.Controls.Add(status);
 
         captureTimer.Tick += (_, _) => FinishCapture();
+        generateTimer.Tick += async (_, _) => { generateTimer.Stop(); await GenerateAsync(); };
         Shown += (_, _) => RegisterHotkeys();
         FormClosed += (_, _) =>
         {
             captureTimer.Stop();
+            generateTimer.Stop();
             StopDrawing();
             UnregisterHotkeys();
             source?.Dispose();
-            preview.Image?.Dispose();
+            sourcePreview.Image?.Dispose();
+            linePreview.Image?.Dispose();
+            lock (sessionLock) { modelSession?.Dispose(); modelSession = null; }
             pauseGate.Dispose();
         };
     }
 
     private static FlowLayoutPanel NewRow() => new()
     {
-        AutoSize = true,
-        WrapContents = true,
-        FlowDirection = FlowDirection.LeftToRight,
-        Margin = new Padding(0, 3, 0, 3),
-        MaximumSize = new Size(440, 0)
+        AutoSize = true, WrapContents = true, FlowDirection = FlowDirection.LeftToRight,
+        Margin = new Padding(0, 3, 0, 3), MaximumSize = new Size(455, 0)
     };
 
     private void RegisterHotkeys()
@@ -191,8 +206,7 @@ public sealed class MainForm : Form
         bool f8 = RegisterHotKey(Handle, HOTKEY_F8, 0, VK_F8);
         bool f9 = RegisterHotKey(Handle, HOTKEY_F9, 0, VK_F9);
         hotkeysRegistered = f8 || f9;
-        if (!f8 || !f9)
-            status.Text = "状态：F8/F9 注册不完整，可能被其他软件占用。";
+        if (!f8 || !f9) status.Text = "状态：F8/F9 注册不完整，可能被其他软件占用。";
     }
 
     private void UnregisterHotkeys()
@@ -211,107 +225,283 @@ public sealed class MainForm : Form
             if (id == HOTKEY_F8 && cts != null)
             {
                 paused = !paused;
-                if (paused) pauseGate.Reset();
-                else pauseGate.Set();
+                if (paused) pauseGate.Reset(); else pauseGate.Set();
                 status.Text = paused ? "状态：已暂停（按 F8 继续）" : "状态：继续绘制";
             }
-            else if (id == HOTKEY_F9)
-            {
-                StopDrawing();
-            }
+            else if (id == HOTKEY_F9) StopDrawing();
         }
         base.WndProc(ref m);
     }
 
-    private void LoadImage()
+    private async Task LoadImageAsync()
     {
         using var dlg = new OpenFileDialog { Filter = "图片|*.png;*.jpg;*.jpeg;*.bmp" };
         if (dlg.ShowDialog() != DialogResult.OK) return;
-
         source?.Dispose();
-        using (var temp = new Bitmap(dlg.FileName))
-            source = new Bitmap(temp);
-
-        preview.Image?.Dispose();
-        preview.Image = new Bitmap(source);
+        using (var temp = new Bitmap(dlg.FileName)) source = new Bitmap(temp);
+        sourcePreview.Image?.Dispose();
+        sourcePreview.Image = new Bitmap(source);
         fileLabel.Text = Path.GetFileName(dlg.FileName);
-        Generate();
+        await GenerateAsync();
     }
 
-    private void Generate()
+    private void ScheduleGenerate()
     {
         if (source == null) return;
-        strokes.Clear();
+        generateTimer.Stop();
+        generateTimer.Start();
+    }
 
-        // 缩小到合理尺寸，避免超大图片导致处理过慢。
-        double factor = Math.Min(1.0, 850.0 / Math.Max(source.Width, source.Height));
-        int w = Math.Max(5, (int)(source.Width * factor));
-        int h = Math.Max(5, (int)(source.Height * factor));
-        using var bmp = new Bitmap(source, new Size(w, h));
-        byte[] gray = new byte[w * h];
-
-        // 快速读取灰度图。
-        var rect = new Rectangle(0, 0, w, h);
-        var data = bmp.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly,
-            System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+    private async Task GenerateAsync()
+    {
+        if (source == null) return;
+        int version = Interlocked.Increment(ref generationVersion);
+        using var snapshot = new Bitmap(source);
+        string modelFile = modelMode.SelectedIndex == 1 ? "anime.onnx" : "u2net.onnx";
+        int detailValue = detail.Value;
+        status.Text = $"状态：正在运行本地 AI 模型（{modelFile}），请稍候…";
         try
         {
-            int stride = data.Stride;
-            byte[] pixels = new byte[stride * h];
-            Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
-            for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
-            {
-                int q = y * stride + x * 4;
-                gray[y * w + x] = (byte)(0.299 * pixels[q + 2] + 0.587 * pixels[q + 1] + 0.114 * pixels[q]);
-            }
+            var result = await Task.Run(() => GenerateStrokes(snapshot, modelFile, detailValue));
+            if (version != Volatile.Read(ref generationVersion)) return;
+            strokes = result.Strokes;
+            strokeWidth = result.Width;
+            strokeHeight = result.Height;
+            UpdateLinePreview();
+            status.Text = $"状态：AI 识别完成，生成 {strokes.Count} 条线稿路径（{strokeWidth}×{strokeHeight}）";
         }
-        finally { bmp.UnlockBits(data); }
-
-        // 轻微平滑，降低照片纹理和压缩噪点带来的碎线。
-        byte[] smooth = new byte[gray.Length];
-        for (int y = 1; y < h - 1; y++)
-        for (int x = 1; x < w - 1; x++)
+        catch (Exception ex)
         {
-            int i = y * w + x;
-            int sum = gray[i] * 4 + gray[i - 1] + gray[i + 1] +
-                      gray[i - w] + gray[i + w] +
-                      gray[i - w - 1] / 2 + gray[i - w + 1] / 2 +
-                      gray[i + w - 1] / 2 + gray[i + w + 1] / 2;
-            smooth[i] = (byte)(sum / 8);
+            if (version == Volatile.Read(ref generationVersion))
+                status.Text = "状态：AI 识别失败：" + ex.Message;
         }
+    }
 
-        // Sobel 边缘检测。细节滑块越高，阈值越低，保留的轮廓越多。
+    private sealed class StrokeResult
+    {
+        public List<List<Point>> Strokes { get; init; } = new();
+        public int Width { get; init; }
+        public int Height { get; init; }
+    }
+
+    private StrokeResult GenerateStrokes(Bitmap original, string modelFile, int detailValue)
+    {
+        double downscale = Math.Min(1.0, 850.0 / Math.Max(original.Width, original.Height));
+        int w = Math.Max(5, (int)Math.Round(original.Width * downscale));
+        int h = Math.Max(5, (int)Math.Round(original.Height * downscale));
+        using var work = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        using (Graphics workGraphics = Graphics.FromImage(work))
+        {
+            workGraphics.Clear(Color.White);
+            workGraphics.DrawImage(original, new Rectangle(0, 0, w, h));
+        }
+        float[] mask = RunSegmentation(work, modelFile);
+        bool[] foreground = new bool[w * h];
+        // 细节滑块控制主体分割阈值：数值越高，保留的主体区域越多。
+        float maskThreshold = 0.62f - (detailValue - 20) * (0.27f / 75f);
+        for (int i = 0; i < foreground.Length; i++) foreground[i] = mask[i] >= maskThreshold;
+        RemoveTinyComponents(foreground, w, h, Math.Max(10, 36 - detailValue / 4));
+
+        byte[] gray = ReadGray(work);
+        byte[] smooth = SmoothGray(gray, w, h);
         bool[] edge = new bool[w * h];
-        int threshold = 330 - detail.Value * 3;
+        int gradientThreshold = 285 - detailValue * 2;
         for (int y = 1; y < h - 1; y++)
         for (int x = 1; x < w - 1; x++)
         {
             int i = y * w + x;
+            if (!foreground[i]) continue;
+            bool boundary = false;
+            int insideNeighbors = 0;
+            for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                if (dx == 0 && dy == 0) continue;
+                if (foreground[(y + dy) * w + x + dx]) insideNeighbors++;
+                else boundary = true;
+            }
+            // 主体外轮廓始终保留；内部线条只取主体内部较明显的边缘，减少背景和细碎纹理。
+            if (boundary) { edge[i] = true; continue; }
+            if (insideNeighbors < 7) continue;
             int gx = -smooth[i - w - 1] + smooth[i - w + 1]
                    - 2 * smooth[i - 1] + 2 * smooth[i + 1]
                    - smooth[i + w - 1] + smooth[i + w + 1];
             int gy = -smooth[i - w - 1] - 2 * smooth[i - w] - smooth[i - w + 1]
                    + smooth[i + w - 1] + 2 * smooth[i + w] + smooth[i + w + 1];
-            edge[i] = gx * gx + gy * gy > threshold * threshold;
+            edge[i] = gx * gx + gy * gy > gradientThreshold * gradientThreshold;
         }
 
-        // Zhang-Suen 细化：把较粗的边缘压成近似单像素线条。
         ThinBinaryImage(edge, w, h);
-
-        // 过滤极短的孤立噪点，再按 8 邻域连接关系追踪连续轮廓。
-        RemoveTinyComponents(edge, w, h, 5);
-        strokes = TraceContours(edge, w, h);
-
-        // 过滤太短的路径，并把相邻像素路径轻微简化，降低鼠标移动次数。
-        strokes = strokes
-            .Where(path => path.Count >= 3 && PathLength(path) >= 5)
-            .Select(path => SimplifyPath(path, 1.0))
-            .Where(path => path.Count >= 2)
+        RemoveTinyComponents(edge, w, h, Math.Max(4, 12 - detailValue / 12));
+        var paths = TraceContours(edge, w, h)
+            .Where(p => p.Count >= 3 && PathLength(p) >= Math.Max(5, 10 - detailValue / 12.0))
+            .Select(p => SimplifyPath(p, detailValue >= 75 ? 0.8 : 1.15))
+            .Where(p => p.Count >= 2)
             .OrderByDescending(PathLength)
             .ToList();
+        return new StrokeResult { Strokes = paths, Width = w, Height = h };
+    }
 
-        status.Text = $"状态：提取到 {strokes.Count} 条连续轮廓线";
+    private float[] RunSegmentation(Bitmap image, string modelFile)
+    {
+        string modelPath = Path.Combine(AppContext.BaseDirectory, "Models", modelFile);
+        if (!File.Exists(modelPath))
+            throw new FileNotFoundException($"找不到模型文件：{modelPath}。请确认 Models 文件夹与 EXE 在同一目录。", modelPath);
+
+        lock (sessionLock)
+        {
+            if (modelSession == null || !string.Equals(loadedModelPath, modelPath, StringComparison.OrdinalIgnoreCase))
+            {
+                modelSession?.Dispose();
+                var options = new SessionOptions { GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL };
+                modelSession = new InferenceSession(modelPath, options);
+                loadedModelPath = modelPath;
+            }
+
+            int size = modelFile.Equals("anime.onnx", StringComparison.OrdinalIgnoreCase) ? 1024 : 320;
+            bool keepAspect = size == 1024;
+            float scale = keepAspect ? Math.Min(size / (float)image.Width, size / (float)image.Height) : 0;
+            int resizedW = keepAspect ? Math.Max(1, (int)Math.Round(image.Width * scale)) : size;
+            int resizedH = keepAspect ? Math.Max(1, (int)Math.Round(image.Height * scale)) : size;
+            int offsetX = keepAspect ? (size - resizedW) / 2 : 0;
+            int offsetY = keepAspect ? (size - resizedH) / 2 : 0;
+
+            using var inputBitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(inputBitmap))
+            {
+                g.Clear(Color.Black);
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(image, new Rectangle(offsetX, offsetY, resizedW, resizedH));
+            }
+            float[] inputData = BuildInputTensor(inputBitmap, size, keepAspect);
+            string inputName = modelSession.InputMetadata.Keys.First();
+            var tensor = new DenseTensor<float>(inputData, new[] { 1, 3, size, size });
+            var input = NamedOnnxValue.CreateFromTensor(inputName, tensor);
+            using IDisposableReadOnlyCollection<DisposableNamedOnnxValue> outputs = modelSession.Run(new[] { input });
+            var output = outputs.First().AsTensor<float>();
+            int[] dims = output.Dimensions.ToArray();
+            int outH = dims[^2], outW = dims[^1];
+            float[] raw = output.ToArray();
+            float min = raw.Min(), max = raw.Max();
+            float range = Math.Max(1e-8f, max - min);
+            for (int i = 0; i < raw.Length; i++) raw[i] = Math.Clamp((raw[i] - min) / range, 0f, 1f);
+
+            // 把模型输出映射回原图尺寸；动漫模型先去掉保持比例时添加的黑边。
+            float[] result = new float[image.Width * image.Height];
+            for (int y = 0; y < image.Height; y++)
+            for (int x = 0; x < image.Width; x++)
+            {
+                float mx = keepAspect ? offsetX + x * scale : x * (size / (float)image.Width);
+                float my = keepAspect ? offsetY + y * scale : y * (size / (float)image.Height);
+                mx *= outW / (float)size;
+                my *= outH / (float)size;
+                result[y * image.Width + x] = SampleBilinear(raw, outW, outH, mx, my);
+            }
+            return result;
+        }
+    }
+
+    private static float[] BuildInputTensor(Bitmap bitmap, int size, bool animeModel)
+    {
+        var rect = new Rectangle(0, 0, size, size);
+        var data = bitmap.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            byte[] pixels = new byte[data.Stride * size];
+            Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+            float[] tensor = new float[3 * size * size];
+            float[] mean = { 0.485f, 0.456f, 0.406f };
+            float[] std = animeModel ? new[] { 1.0f, 1.0f, 1.0f } : new[] { 0.229f, 0.224f, 0.225f };
+            int plane = size * size;
+            for (int y = 0; y < size; y++)
+            for (int x = 0; x < size; x++)
+            {
+                int p = y * data.Stride + x * 4;
+                int i = y * size + x;
+                float r = pixels[p + 2] / 255f;
+                float g = pixels[p + 1] / 255f;
+                float b = pixels[p] / 255f;
+                tensor[i] = (r - mean[0]) / std[0];
+                tensor[plane + i] = (g - mean[1]) / std[1];
+                tensor[2 * plane + i] = (b - mean[2]) / std[2];
+            }
+            return tensor;
+        }
+        finally { bitmap.UnlockBits(data); }
+    }
+
+    private static float SampleBilinear(float[] data, int width, int height, float x, float y)
+    {
+        x = Math.Clamp(x, 0, width - 1);
+        y = Math.Clamp(y, 0, height - 1);
+        int x0 = (int)x, y0 = (int)y;
+        int x1 = Math.Min(width - 1, x0 + 1), y1 = Math.Min(height - 1, y0 + 1);
+        float fx = x - x0, fy = y - y0;
+        float a = data[y0 * width + x0] * (1 - fx) + data[y0 * width + x1] * fx;
+        float b = data[y1 * width + x0] * (1 - fx) + data[y1 * width + x1] * fx;
+        return a * (1 - fy) + b * fy;
+    }
+
+    private static byte[] ReadGray(Bitmap bmp)
+    {
+        int w = bmp.Width, h = bmp.Height;
+        byte[] gray = new byte[w * h];
+        var rect = new Rectangle(0, 0, w, h);
+        var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            byte[] pixels = new byte[data.Stride * h];
+            Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+            for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int p = y * data.Stride + x * 4;
+                gray[y * w + x] = (byte)(0.299 * pixels[p + 2] + 0.587 * pixels[p + 1] + 0.114 * pixels[p]);
+            }
+        }
+        finally { bmp.UnlockBits(data); }
+        return gray;
+    }
+
+    private static byte[] SmoothGray(byte[] gray, int w, int h)
+    {
+        byte[] smooth = (byte[])gray.Clone();
+        for (int y = 1; y < h - 1; y++)
+        for (int x = 1; x < w - 1; x++)
+        {
+            int i = y * w + x;
+            int sum = gray[i] * 4 + gray[i - 1] + gray[i + 1] + gray[i - w] + gray[i + w]
+                    + (gray[i - w - 1] + gray[i - w + 1] + gray[i + w - 1] + gray[i + w + 1]) / 2;
+            smooth[i] = (byte)(sum / 8);
+        }
+        return smooth;
+    }
+
+    private void UpdateLinePreview()
+    {
+        var bmp = new Bitmap(340, 190);
+        using (Graphics g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.White);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (strokeWidth > 0 && strokeHeight > 0 && strokes.Count > 0)
+            {
+                float scale = Math.Min(320f / strokeWidth, 170f / strokeHeight);
+                float ox = (340 - strokeWidth * scale) / 2f;
+                float oy = (190 - strokeHeight * scale) / 2f;
+                using var pen = new Pen(Color.Black, 1.35f);
+                foreach (var path in strokes)
+                {
+                    if (path.Count < 2) continue;
+                    var pts = path.Select(p => new PointF(ox + p.X * scale, oy + p.Y * scale)).ToArray();
+                    g.DrawLines(pen, pts);
+                }
+            }
+        }
+        var old = linePreview.Image;
+        linePreview.Image = bmp;
+        old?.Dispose();
     }
 
     private static void ThinBinaryImage(bool[] image, int width, int height)
@@ -329,31 +519,19 @@ public sealed class MainForm : Form
                 {
                     int i = y * width + x;
                     if (!image[i]) continue;
-
-                    bool p2 = image[i - width];
-                    bool p3 = image[i - width + 1];
-                    bool p4 = image[i + 1];
-                    bool p5 = image[i + width + 1];
-                    bool p6 = image[i + width];
-                    bool p7 = image[i + width - 1];
-                    bool p8 = image[i - 1];
-                    bool p9 = image[i - width - 1];
-
+                    bool p2 = image[i - width], p3 = image[i - width + 1], p4 = image[i + 1], p5 = image[i + width + 1];
+                    bool p6 = image[i + width], p7 = image[i + width - 1], p8 = image[i - 1], p9 = image[i - width - 1];
                     bool[] n = { p2, p3, p4, p5, p6, p7, p8, p9 };
                     int count = n.Count(v => v);
                     if (count < 2 || count > 6) continue;
-
                     int transitions = 0;
-                    for (int k = 0; k < 8; k++)
-                        if (!n[k] && n[(k + 1) % 8]) transitions++;
+                    for (int k = 0; k < 8; k++) if (!n[k] && n[(k + 1) % 8]) transitions++;
                     if (transitions != 1) continue;
-
-                    bool conditionA = phase == 0
+                    bool condition = phase == 0
                         ? !(p2 && p4 && p6) && !(p4 && p6 && p8)
                         : !(p2 && p4 && p8) && !(p2 && p6 && p8);
-                    if (conditionA) remove.Add(i);
+                    if (condition) remove.Add(i);
                 }
-
                 if (remove.Count > 0)
                 {
                     foreach (int i in remove) image[i] = false;
@@ -368,19 +546,13 @@ public sealed class MainForm : Form
         bool[] seen = new bool[image.Length];
         var queue = new Queue<int>();
         var component = new List<int>();
-
         for (int i = 0; i < image.Length; i++)
         {
             if (!image[i] || seen[i]) continue;
-            queue.Clear();
-            component.Clear();
-            queue.Enqueue(i);
-            seen[i] = true;
-
+            queue.Clear(); component.Clear(); queue.Enqueue(i); seen[i] = true;
             while (queue.Count > 0)
             {
-                int p = queue.Dequeue();
-                component.Add(p);
+                int p = queue.Dequeue(); component.Add(p);
                 int x = p % width, y = p / width;
                 for (int dy = -1; dy <= 1; dy++)
                 for (int dx = -1; dx <= 1; dx++)
@@ -389,16 +561,10 @@ public sealed class MainForm : Form
                     int nx = x + dx, ny = y + dy;
                     if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
                     int ni = ny * width + nx;
-                    if (image[ni] && !seen[ni])
-                    {
-                        seen[ni] = true;
-                        queue.Enqueue(ni);
-                    }
+                    if (image[ni] && !seen[ni]) { seen[ni] = true; queue.Enqueue(ni); }
                 }
             }
-
-            if (component.Count < minimumSize)
-                foreach (int p in component) image[p] = false;
+            if (component.Count < minimumSize) foreach (int p in component) image[p] = false;
         }
     }
 
@@ -406,7 +572,6 @@ public sealed class MainForm : Form
     {
         var result = new List<List<Point>>();
         var visitedEdges = new HashSet<long>();
-
         List<int> Neighbors(int index)
         {
             var list = new List<int>(8);
@@ -422,74 +587,57 @@ public sealed class MainForm : Form
             }
             return list;
         }
-
         long EdgeKey(int a, int b)
         {
             int lo = Math.Min(a, b), hi = Math.Max(a, b);
             return ((long)lo << 32) | (uint)hi;
         }
-
-        // 先从端点和交叉点出发，路径遇到下一个节点时结束。
         for (int i = 0; i < image.Length; i++)
         {
             if (!image[i]) continue;
             var neighbors = Neighbors(i);
             if (neighbors.Count == 2) continue;
-
             foreach (int next in neighbors)
             {
                 long key = EdgeKey(i, next);
                 if (!visitedEdges.Add(key)) continue;
-
                 var path = new List<Point> { new(i % width, i / width) };
                 int previous = i, current = next;
                 path.Add(new Point(current % width, current / width));
-
                 while (true)
                 {
                     var around = Neighbors(current);
                     if (around.Count != 2) break;
                     int candidate = around[0] == previous ? around[1] : around[0];
-                    long nextKey = EdgeKey(current, candidate);
-                    if (!visitedEdges.Add(nextKey)) break;
-                    previous = current;
-                    current = candidate;
+                    if (!visitedEdges.Add(EdgeKey(current, candidate))) break;
+                    previous = current; current = candidate;
                     path.Add(new Point(current % width, current / width));
                 }
-
                 if (path.Count >= 2) result.Add(path);
             }
         }
-
-        // 再处理没有端点的闭合轮廓。
         for (int i = 0; i < image.Length; i++)
         {
             if (!image[i]) continue;
             foreach (int next in Neighbors(i))
             {
-                long key = EdgeKey(i, next);
-                if (visitedEdges.Contains(key)) continue;
-
+                if (visitedEdges.Contains(EdgeKey(i, next))) continue;
                 var path = new List<Point> { new(i % width, i / width) };
                 int previous = i, current = next;
-                visitedEdges.Add(key);
+                visitedEdges.Add(EdgeKey(i, next));
                 path.Add(new Point(current % width, current / width));
-
                 int guard = image.Length;
                 while (current != i && guard-- > 0)
                 {
-                    var around = Neighbors(current);
-                    int candidate = around.FirstOrDefault(n => n != previous && !visitedEdges.Contains(EdgeKey(current, n)), -1);
+                    int candidate = Neighbors(current).FirstOrDefault(n => n != previous && !visitedEdges.Contains(EdgeKey(current, n)), -1);
                     if (candidate < 0) break;
                     visitedEdges.Add(EdgeKey(current, candidate));
-                    previous = current;
-                    current = candidate;
+                    previous = current; current = candidate;
                     if (current != i) path.Add(new Point(current % width, current / width));
                 }
                 if (path.Count >= 3) result.Add(path);
             }
         }
-
         return result;
     }
 
@@ -498,8 +646,7 @@ public sealed class MainForm : Form
         double length = 0;
         for (int i = 1; i < path.Count; i++)
         {
-            int dx = path[i].X - path[i - 1].X;
-            int dy = path[i].Y - path[i - 1].Y;
+            int dx = path[i].X - path[i - 1].X, dy = path[i].Y - path[i - 1].Y;
             length += Math.Sqrt(dx * dx + dy * dy);
         }
         return length;
@@ -513,47 +660,33 @@ public sealed class MainForm : Form
         var stack = new Stack<(int start, int end)>();
         stack.Push((0, points.Count - 1));
         double toleranceSquared = tolerance * tolerance;
-
         while (stack.Count > 0)
         {
             var (start, end) = stack.Pop();
             Point a = points[start], b = points[end];
-            double dx = b.X - a.X, dy = b.Y - a.Y;
-            double denom = dx * dx + dy * dy;
-            double maxDistance = -1;
-            int maxIndex = -1;
-
+            double dx = b.X - a.X, dy = b.Y - a.Y, denom = dx * dx + dy * dy;
+            double maxDistance = -1; int maxIndex = -1;
             for (int i = start + 1; i < end; i++)
             {
-                double t = denom == 0 ? 0 :
-                    Math.Clamp(((points[i].X - a.X) * dx + (points[i].Y - a.Y) * dy) / denom, 0, 1);
+                double t = denom == 0 ? 0 : Math.Clamp(((points[i].X - a.X) * dx + (points[i].Y - a.Y) * dy) / denom, 0, 1);
                 double px = a.X + t * dx, py = a.Y + t * dy;
                 double ex = points[i].X - px, ey = points[i].Y - py;
                 double distance = ex * ex + ey * ey;
                 if (distance > maxDistance) { maxDistance = distance; maxIndex = i; }
             }
-
             if (maxDistance > toleranceSquared && maxIndex > start)
             {
-                keep[maxIndex] = true;
-                stack.Push((start, maxIndex));
-                stack.Push((maxIndex, end));
+                keep[maxIndex] = true; stack.Push((start, maxIndex)); stack.Push((maxIndex, end));
             }
         }
-
         var simplified = new List<Point>();
-        for (int i = 0; i < points.Count; i++)
-            if (keep[i]) simplified.Add(points[i]);
+        for (int i = 0; i < points.Count; i++) if (keep[i]) simplified.Add(points[i]);
         return simplified;
     }
 
     private void BeginCapture(bool top)
     {
-        if (cts != null)
-        {
-            MessageBox.Show("请先停止当前绘画，再校准画布。");
-            return;
-        }
+        if (cts != null) { MessageBox.Show("请先停止当前绘画，再校准画布。"); return; }
         captureTop = top;
         status.Text = "请切换到游戏，把鼠标放到画布" + (top ? "左上角" : "右下角") + "，3.5 秒后记录。";
         WindowState = FormWindowState.Minimized;
@@ -564,11 +697,10 @@ public sealed class MainForm : Form
     {
         captureTimer.Stop();
         GetCursorPos(out POINT p);
-        if (captureTop) topLeft = new Point(p.X, p.Y);
-        else bottomRight = new Point(p.X, p.Y);
+        if (captureTop) topLeft = new Point(p.X, p.Y); else bottomRight = new Point(p.X, p.Y);
         WindowState = FormWindowState.Normal;
         Activate();
-        status.Text = $"已记录 {(captureTop ? "左上角" : "右下角")}：{p.X},{p.Y}";
+        status.Text = $"已记录 {(captureTop ? "左上角" : "右下角" )}：{p.X},{p.Y}";
     }
 
     private async Task StartDrawing()
@@ -576,33 +708,22 @@ public sealed class MainForm : Form
         if (cts != null) return;
         if (source == null || strokes.Count == 0)
         {
-            MessageBox.Show("请先选择图片。");
-            return;
+            MessageBox.Show("请先选择图片并等待 AI 识别完成。"); return;
         }
-        if (topLeft == null || bottomRight == null ||
-            bottomRight.Value.X <= topLeft.Value.X || bottomRight.Value.Y <= topLeft.Value.Y)
+        if (topLeft == null || bottomRight == null || bottomRight.Value.X <= topLeft.Value.X || bottomRight.Value.Y <= topLeft.Value.Y)
         {
-            MessageBox.Show("请先正确校准画布。");
-            return;
+            MessageBox.Show("请先正确校准画布。"); return;
         }
-
-        // 先复制数据，后台绘画不直接读取界面控件。
         var paths = strokes.Select(s => s.ToArray()).ToArray();
-        var tl = topLeft.Value;
-        var br = bottomRight.Value;
-        int imageWidth = source.Width, imageHeight = source.Height;
+        var tl = topLeft.Value; var br = bottomRight.Value;
         int cw = br.X - tl.X - 20, ch = br.Y - tl.Y - 20;
-        double scale = Math.Min(cw / (double)imageWidth, ch / (double)imageHeight);
-        double ox = tl.X + 10 + (cw - imageWidth * scale) / 2;
-        double oy = tl.Y + 10 + (ch - imageHeight * scale) / 2;
+        double scale = Math.Min(cw / (double)strokeWidth, ch / (double)strokeHeight);
+        double ox = tl.X + 10 + (cw - strokeWidth * scale) / 2;
+        double oy = tl.Y + 10 + (ch - strokeHeight * scale) / 2;
         int delay = speed.SelectedIndex switch { 0 => 12, 2 => 2, _ => 5 };
-
         cts = new CancellationTokenSource();
         CancellationToken token = cts.Token;
-        paused = false;
-        pauseGate.Set();
-        Hide();
-
+        paused = false; pauseGate.Set(); Hide();
         try
         {
             await Task.Run(async () =>
@@ -610,12 +731,10 @@ public sealed class MainForm : Form
                 await Task.Delay(4000, token);
                 foreach (var path in paths)
                 {
-                    token.ThrowIfCancellationRequested();
-                    pauseGate.Wait(token);
+                    token.ThrowIfCancellationRequested(); pauseGate.Wait(token);
                     for (int i = 0; i < path.Length; i++)
                     {
-                        token.ThrowIfCancellationRequested();
-                        pauseGate.Wait(token);
+                        token.ThrowIfCancellationRequested(); pauseGate.Wait(token);
                         int x = (int)(ox + path[i].X * scale);
                         int y = (int)(oy + path[i].Y * scale);
                         SetCursorPos(x, y);
@@ -627,31 +746,19 @@ public sealed class MainForm : Form
             }, token);
             status.Text = "状态：绘制完成";
         }
-        catch (OperationCanceledException)
-        {
-            status.Text = "状态：已停止";
-        }
-        catch (Exception ex)
-        {
-            status.Text = "状态：绘画出错：" + ex.Message;
-        }
+        catch (OperationCanceledException) { status.Text = "状态：已停止"; }
+        catch (Exception ex) { status.Text = "状态：绘画出错：" + ex.Message; }
         finally
         {
             mouse_event(MOUSE_UP, 0, 0, 0, UIntPtr.Zero);
-            Show();
-            WindowState = FormWindowState.Normal;
-            Activate();
-            cts?.Dispose();
-            cts = null;
-            paused = false;
-            pauseGate.Set();
+            Show(); WindowState = FormWindowState.Normal; Activate();
+            cts?.Dispose(); cts = null; paused = false; pauseGate.Set();
         }
     }
 
     private void StopDrawing()
     {
-        try { cts?.Cancel(); }
-        catch (ObjectDisposedException) { }
+        try { cts?.Cancel(); } catch (ObjectDisposedException) { }
         pauseGate.Set();
         mouse_event(MOUSE_UP, 0, 0, 0, UIntPtr.Zero);
     }
