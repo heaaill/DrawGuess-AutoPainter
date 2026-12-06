@@ -48,16 +48,27 @@ public sealed class MainForm : Form
         public uint mouseData, dwFlags, time;
         public UIntPtr dwExtraInfo;
     }
-    [DllImport("user32.dll", SetLastError = true)] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint vk);
-    [DllImport("user32.dll", SetLastError = true)] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+    // WH_KEYBOARD_LL 全局键盘钩子：即使绘画窗口最小化、游戏处于前台，也能收到 F8/F9。
+    private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KBDLLHOOKSTRUCT
+    {
+        public uint vkCode, scanCode, flags, time;
+        public UIntPtr dwExtraInfo;
+    }
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc callback, IntPtr hMod, uint threadId);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto)] private static extern IntPtr GetModuleHandle(string? moduleName);
+    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")] private static extern uint TimeBeginPeriod(uint period);
+    [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")] private static extern uint TimeEndPeriod(uint period);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X, Y; }
 
-    // 通过 SendInput 注入真正的鼠标输入事件。绝对坐标按虚拟桌面归一化，兼容多显示器。
-    private static void SendMouseInput(uint flags, int x = 0, int y = 0)
+    private static INPUT CreateMouseInput(uint flags, int x = 0, int y = 0)
     {
-        var input = new INPUT
+        return new INPUT
         {
             type = INPUT_MOUSE,
             U = new InputUnion
@@ -69,13 +80,19 @@ public sealed class MainForm : Form
                 }
             }
         };
+    }
 
-        uint sent = SendInput(1, new[] { input }, Marshal.SizeOf<INPUT>());
-        if (sent != 1)
+    private static void SendMouseInputs(params INPUT[] inputs)
+    {
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+        if (sent != (uint)inputs.Length)
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "SendInput 鼠标事件发送失败");
     }
 
-    private static void SendMouseMove(int screenX, int screenY)
+    private static void SendMouseInput(uint flags, int x = 0, int y = 0) =>
+        SendMouseInputs(CreateMouseInput(flags, x, y));
+
+    private static (int X, int Y) NormalizeScreenPoint(int screenX, int screenY)
     {
         int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
         int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -83,9 +100,13 @@ public sealed class MainForm : Form
         int height = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
         int normalizedX = width <= 1 ? 0 : (int)Math.Round((screenX - left) * 65535.0 / (width - 1));
         int normalizedY = height <= 1 ? 0 : (int)Math.Round((screenY - top) * 65535.0 / (height - 1));
-        normalizedX = Math.Clamp(normalizedX, 0, 65535);
-        normalizedY = Math.Clamp(normalizedY, 0, 65535);
-        SendMouseInput(MOUSE_MOVE | MOUSE_ABSOLUTE | MOUSE_VIRTUALDESK, normalizedX, normalizedY);
+        return (Math.Clamp(normalizedX, 0, 65535), Math.Clamp(normalizedY, 0, 65535));
+    }
+
+    private static void SendMouseMove(int screenX, int screenY)
+    {
+        var p = NormalizeScreenPoint(screenX, screenY);
+        SendMouseInput(MOUSE_MOVE | MOUSE_ABSOLUTE | MOUSE_VIRTUALDESK, p.X, p.Y);
     }
 
     private static void SendMouseButton(bool down) => SendMouseInput(down ? MOUSE_DOWN : MOUSE_UP);
@@ -102,9 +123,10 @@ public sealed class MainForm : Form
     private const uint MOUSE_ABSOLUTE = 0x8000, MOUSE_VIRTUALDESK = 0x4000;
     private const int SM_XVIRTUALSCREEN = 76, SM_YVIRTUALSCREEN = 77;
     private const int SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79;
-    private const int WM_HOTKEY = 0x0312, HOTKEY_F8 = 1, HOTKEY_F9 = 2;
+    private const int WH_KEYBOARD_LL = 13;
+    private const int WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101;
+    private const int WM_SYSKEYDOWN = 0x0104, WM_SYSKEYUP = 0x0105;
     private const uint VK_F8 = 0x77, VK_F9 = 0x78;
-    private const uint MOD_NOREPEAT = 0x4000;
 
     private readonly PictureBox sourcePreview = new()
     {
@@ -157,7 +179,10 @@ public sealed class MainForm : Form
     private List<List<Point>> strokes = new();
     private int strokeWidth, strokeHeight;
     private Point? topLeft, bottomRight;
-    private bool captureTop, paused, f8Registered, f9Registered, allowClose;
+    private bool captureTop, paused, allowClose;
+    private IntPtr keyboardHook = IntPtr.Zero;
+    private LowLevelKeyboardProc? keyboardProc;
+    private int f8KeyDown, f9KeyDown;
     private CancellationTokenSource? cts;
     private InferenceSession? modelSession;
     private string? loadedModelPath;
@@ -264,7 +289,7 @@ public sealed class MainForm : Form
         });
         content.Controls.Add(new Label
         {
-            Text = "开始后有 4 秒切回游戏。绘画期间：F8 暂停/继续，F9 紧急停止；也可使用窗口内停止按钮。新增极速模式；鼠标移动不再逐点等待。模型在本机运行，不需要联网。",
+            Text = "开始后有 4 秒切回游戏。绘画期间：全局 F8 暂停/继续，F9 紧急停止；也可使用窗口内停止按钮。曲线使用连续 SendInput 轨迹，模型在本机运行，不需要联网。",
             AutoSize = true, MaximumSize = new Size(450, 0), Margin = new Padding(3)
         });
         content.Controls.Add(status);
@@ -310,53 +335,95 @@ public sealed class MainForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        RegisterHotkeys();
+        InstallKeyboardHook();
     }
 
     protected override void OnHandleDestroyed(EventArgs e)
     {
-        UnregisterHotkeys();
+        RemoveKeyboardHook();
         base.OnHandleDestroyed(e);
     }
 
-    private void RegisterHotkeys()
+    private void InstallKeyboardHook()
     {
-        if (!IsHandleCreated) return;
-        f8Registered = RegisterHotKey(Handle, HOTKEY_F8, MOD_NOREPEAT, VK_F8);
-        f9Registered = RegisterHotKey(Handle, HOTKEY_F9, MOD_NOREPEAT, VK_F9);
-        if (!f8Registered || !f9Registered)
+        if (keyboardHook != IntPtr.Zero) return;
+        keyboardProc = KeyboardHookCallback;
+        keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, keyboardProc, GetModuleHandle(null), 0);
+        if (keyboardHook == IntPtr.Zero)
         {
-            string missing = string.Join("、", new[]
-            {
-                f8Registered ? null : "F8",
-                f9Registered ? null : "F9"
-            }.Where(x => x != null));
-            status.Text = $"状态：全局热键 {missing} 注册失败，可能被其他程序占用；请关闭占用热键的软件后重启。";
+            int error = Marshal.GetLastWin32Error();
+            status.Text = $"状态：全局 F8/F9 快捷键初始化失败（错误 {error}），请尝试管理员身份运行。";
+        }
+        else
+        {
+            status.Text = "状态：全局快捷键已就绪（F8 暂停/继续，F9 停止）";
         }
     }
 
-    private void UnregisterHotkeys()
+    private void RemoveKeyboardHook()
     {
-        if (!IsHandleCreated) return;
-        if (f8Registered) UnregisterHotKey(Handle, HOTKEY_F8);
-        if (f9Registered) UnregisterHotKey(Handle, HOTKEY_F9);
-        f8Registered = f9Registered = false;
+        if (keyboardHook != IntPtr.Zero)
+        {
+            UnhookWindowsHookEx(keyboardHook);
+            keyboardHook = IntPtr.Zero;
+        }
+        keyboardProc = null;
+        Interlocked.Exchange(ref f8KeyDown, 0);
+        Interlocked.Exchange(ref f9KeyDown, 0);
     }
 
-    protected override void WndProc(ref Message m)
+    private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (m.Msg == WM_HOTKEY)
+        if (nCode >= 0 && lParam != IntPtr.Zero)
         {
-            int id = m.WParam.ToInt32();
-            if (id == HOTKEY_F8 && f8Registered && cts != null)
+            int message = wParam.ToInt32();
+            uint key = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam).vkCode;
+            bool keyDown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+            bool keyUp = message == WM_KEYUP || message == WM_SYSKEYUP;
+
+            if (key == VK_F8)
             {
-                paused = !paused;
-                if (paused) pauseGate.Reset(); else pauseGate.Set();
-                status.Text = paused ? "状态：已暂停（按 F8 继续）" : "状态：继续绘制";
+                if (keyDown && Interlocked.Exchange(ref f8KeyDown, 1) == 0) QueueHotkeyAction(true);
+                else if (keyUp) Interlocked.Exchange(ref f8KeyDown, 0);
             }
-            else if (id == HOTKEY_F9 && f9Registered && cts != null) StopDrawing();
+            else if (key == VK_F9)
+            {
+                if (keyDown && Interlocked.Exchange(ref f9KeyDown, 1) == 0) QueueHotkeyAction(false);
+                else if (keyUp) Interlocked.Exchange(ref f9KeyDown, 0);
+            }
         }
-        base.WndProc(ref m);
+        return CallNextHookEx(keyboardHook, nCode, wParam, lParam);
+    }
+
+    private void QueueHotkeyAction(bool pauseToggle)
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                if (IsDisposed || Disposing || cts == null) return;
+                if (pauseToggle)
+                {
+                    paused = !paused;
+                    if (paused)
+                    {
+                        pauseGate.Reset();
+                        status.Text = "状态：已暂停（F8 继续，F9 停止）";
+                    }
+                    else
+                    {
+                        pauseGate.Set();
+                        status.Text = "状态：继续绘制";
+                    }
+                }
+                else
+                {
+                    StopDrawing();
+                }
+            }));
+        }
+        catch (InvalidOperationException) { }
     }
 
     private async Task LoadImageAsync()
@@ -422,7 +489,7 @@ public sealed class MainForm : Form
 
     private StrokeResult GenerateStrokes(Bitmap original, string modelFile, int detailValue, int mode)
     {
-        double downscale = Math.Min(1.0, 1000.0 / Math.Max(original.Width, original.Height));
+        double downscale = Math.Min(1.0, 900.0 / Math.Max(original.Width, original.Height));
         int w = Math.Max(5, (int)Math.Round(original.Width * downscale));
         int h = Math.Max(5, (int)Math.Round(original.Height * downscale));
         using var work = new Bitmap(w, h, PixelFormat.Format32bppArgb);
@@ -537,6 +604,9 @@ public sealed class MainForm : Form
         }).OrderByDescending(x => x.Length).ToList();
 
         int n = ranked.Count;
+        // 大量碎笔画时，逐笔寻找最近端点会退化为 O(n²)，识别时间会明显拉长。
+        // 超过阈值直接沿用长度排序（本身已经按长到短排列），避免卡在排序阶段。
+        if (n > 420) return ranked.Select(x => x.Path).ToList();
         int primaryEnd = Math.Max(1, (int)Math.Ceiling(n * 0.14));
         int structureEnd = Math.Max(primaryEnd, (int)Math.Ceiling(n * 0.42));
         int detailEnd = Math.Max(structureEnd, (int)Math.Ceiling(n * 0.78));
@@ -1468,9 +1538,7 @@ public sealed class MainForm : Form
         int selectedSpeed = speed.SelectedIndex;
         // strokes 已按预览顺序排序；实际绘制直接使用同一顺序，不再二次排序。
         var paths = strokes.Where(s => s != null && s.Count >= 2)
-            // 极速也保留足够密的曲线采样点，不能把整条曲线压缩成起点到终点的直线段。
-            .Select(s => ResamplePath(s, selectedSpeed switch { 0 => 2.2, 1 => 2.4, 2 => 2.7, _ => 3.0 }).ToArray())
-            .Where(s => s.Length >= 2).ToArray();
+            .Select(s => s.ToArray()).ToArray();
         if (paths.Length == 0)
         {
             MessageBox.Show("没有可绘制的有效笔画。");
@@ -1494,19 +1562,21 @@ public sealed class MainForm : Form
         // 使数千个小点累计成很长时间。新版先重采样，再减少不必要的逐点等待。
         double maxMovePixels = selectedSpeed switch
         {
-            0 => 2.8,  // 细密跟随曲线
-            1 => 3.0,
-            2 => 3.3,
-            _ => 3.6 // 极速仍限制单次移动距离，避免折线化
+            0 => 3.6,  // 慢速保留较密轨迹
+            1 => 4.0,
+            2 => 4.4,
+            _ => 4.8 // 极速仍限制单次移动距离，保留曲线而非只发端点
         };
-        int pressSettleMs = selectedSpeed switch { 0 => 14, 1 => 8, 2 => 5, _ => 3 };
-        int strokeGapMs = selectedSpeed switch { 0 => 10, 1 => 5, 2 => 2, _ => 0 };
-        // 游戏通过轮询鼠标输入采样轨迹；每个 SendInput 移动事件之间留出短间隔，
-        // 极速档也不能把整段路径一次性塞入，否则游戏可能只识别到起点和终点。
-        int moveEventIntervalMs = selectedSpeed switch { 0 => 8, 1 => 6, 2 => 5, _ => 5 };
+        int pressSettleMs = selectedSpeed switch { 0 => 8, 1 => 5, 2 => 3, _ => 2 };
+        int strokeGapMs = selectedSpeed switch { 0 => 5, 1 => 3, 2 => 2, _ => 2 };
+        int penUpTransitionMs = selectedSpeed switch { 0 => 5, 1 => 4, 2 => 3, _ => 2 };
+        // 提升 Windows 定时器精度后使用 1ms 级节奏，避免 Task.Delay(5) 实际膨胀到约 15ms。
+        int moveEventIntervalMs = selectedSpeed == 0 ? 2 : 1;
+        double screenSampleSpacing = selectedSpeed switch { 0 => 2.5, 1 => 2.9, 2 => 3.3, _ => 3.7 };
 
         cts = new CancellationTokenSource();
         CancellationToken token = cts.Token;
+        bool timerResolutionRaised = TimeBeginPeriod(1) == 0;
         paused = false;
         pauseGate.Set();
         // 最小化而不是 Hide：保持主窗体 HWND 不变，避免全局热键失去目标窗口。
@@ -1540,16 +1610,26 @@ public sealed class MainForm : Form
             await Task.Run(async () =>
             {
                 await Task.Delay(4000, token);
-                foreach (var path in paths)
+                foreach (var sourcePath in paths)
                 {
                     token.ThrowIfCancellationRequested();
                     pauseGate.Wait(token);
                     token.ThrowIfCancellationRequested();
 
-                    Point first = new(
-                        (int)Math.Round(ox + path[0].X * scale),
-                        (int)Math.Round(oy + path[0].Y * scale));
+                    // 先映射到屏幕坐标，再按屏幕像素间距重采样；不同画布缩放比例下
+                    // 都能保持合适的曲线密度，避免放大画布时产生过多鼠标事件。
+                    var screenPoints = sourcePath.Select(p => new Point(
+                        (int)Math.Round(ox + p.X * scale),
+                        (int)Math.Round(oy + p.Y * scale))).ToArray();
+                    var path = ResamplePath(screenPoints, screenSampleSpacing).ToArray();
+                    if (path.Length < 2) continue;
+
+                    Point first = path[0];
                     SetLeftButton(false);
+                    // 强制发送抬笔事件，并留出明确的抬笔窗口，再移动到下一笔起点。
+                    // 这样即使游戏按帧轮询鼠标状态，也不会把上一笔末端与下一笔起点连起来。
+                    SendMouseButton(false);
+                    await Task.Delay(penUpTransitionMs, token);
                     SendMouseMove(first.X, first.Y);
                     await Task.Delay(pressSettleMs, token);
                     SetLeftButton(true);
@@ -1559,9 +1639,7 @@ public sealed class MainForm : Form
                     for (int i = 1; i < path.Length; i++)
                     {
                         token.ThrowIfCancellationRequested();
-                        Point target = new(
-                            (int)Math.Round(ox + path[i].X * scale),
-                            (int)Math.Round(oy + path[i].Y * scale));
+                        Point target = path[i];
                         double dx = target.X - previous.X;
                         double dy = target.Y - previous.Y;
                         double distance = Math.Sqrt(dx * dx + dy * dy);
@@ -1602,6 +1680,7 @@ public sealed class MainForm : Form
             try { SetLeftButton(false); }
             catch { TryReleaseMouseButton(); }
             TryReleaseMouseButton();
+            if (timerResolutionRaised) TimeEndPeriod(1);
 
             if (!IsDisposed && !Disposing)
             {
