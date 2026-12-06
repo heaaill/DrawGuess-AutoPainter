@@ -898,3 +898,4 @@ public sealed class MainForm : Form
         pauseGate.Set();
     }
 }
+}
