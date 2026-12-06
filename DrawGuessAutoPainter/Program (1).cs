@@ -70,6 +70,10 @@ public sealed class MainForm : Form
     {
         DropDownStyle = ComboBoxStyle.DropDownList, Width = 220
     };
+    private readonly ComboBox processingMode = new()
+    {
+        DropDownStyle = ComboBoxStyle.DropDownList, Width = 220
+    };
     private readonly System.Windows.Forms.Timer captureTimer = new() { Interval = 3500 };
     private readonly System.Windows.Forms.Timer generateTimer = new() { Interval = 450 };
     private readonly ManualResetEventSlim pauseGate = new(true);
@@ -111,7 +115,7 @@ public sealed class MainForm : Form
         });
         content.Controls.Add(new Label
         {
-            Text = "本地 AI 分割主体 → 提取轮廓线稿 → 预览 → 模拟鼠标绘画",
+            Text = "双模式提取线条 → 统一笔画路径 → 预览 → 模拟鼠标绘画",
             AutoSize = true, Margin = new Padding(3, 0, 3, 8)
         });
 
@@ -129,6 +133,18 @@ public sealed class MainForm : Form
         modelMode.SelectedIndexChanged += (_, _) => ScheduleGenerate();
         modelRow.Controls.Add(modelMode);
         content.Controls.Add(modelRow);
+
+        var processingRow = NewRow();
+        processingRow.Controls.Add(new Label { Text = "线条提取：", AutoSize = true, Padding = new Padding(0, 7, 0, 0) });
+        processingMode.Items.AddRange(new object[] { "描边模式（照片 / 真人 / 动物）", "单线模式（线稿 / 图标）" });
+        processingMode.SelectedIndex = 0;
+        processingMode.SelectedIndexChanged += (_, _) =>
+        {
+            modelMode.Enabled = processingMode.SelectedIndex == 0;
+            ScheduleGenerate();
+        };
+        processingRow.Controls.Add(processingMode);
+        content.Controls.Add(processingRow);
 
         content.Controls.Add(new Label { Text = "原图预览：", AutoSize = true, Margin = new Padding(3, 6, 3, 0) });
         content.Controls.Add(sourcePreview);
@@ -259,16 +275,19 @@ public sealed class MainForm : Form
         using var snapshot = new Bitmap(source);
         string modelFile = modelMode.SelectedIndex == 1 ? "anime.onnx" : "u2net.onnx";
         int detailValue = detail.Value;
-        status.Text = $"状态：正在运行本地 AI 模型（{modelFile}），请稍候…";
+        int mode = processingMode.SelectedIndex;
+        status.Text = mode == 0
+            ? $"状态：描边模式，正在运行主体识别和 Canny 边缘提取（{modelFile}）…"
+            : "状态：单线模式，正在执行 Otsu 二值化和骨架提取…";
         try
         {
-            var result = await Task.Run(() => GenerateStrokes(snapshot, modelFile, detailValue));
+            var result = await Task.Run(() => GenerateStrokes(snapshot, modelFile, detailValue, mode));
             if (version != Volatile.Read(ref generationVersion)) return;
             strokes = result.Strokes;
             strokeWidth = result.Width;
             strokeHeight = result.Height;
             UpdateLinePreview();
-            status.Text = $"状态：AI 识别完成，生成 {strokes.Count} 条线稿路径（{strokeWidth}×{strokeHeight}）";
+            status.Text = $"状态：线稿生成完成，生成 {strokes.Count} 条连续笔画（{strokeWidth}×{strokeHeight}）";
         }
         catch (Exception ex)
         {
@@ -284,7 +303,7 @@ public sealed class MainForm : Form
         public int Height { get; init; }
     }
 
-    private StrokeResult GenerateStrokes(Bitmap original, string modelFile, int detailValue)
+    private StrokeResult GenerateStrokes(Bitmap original, string modelFile, int detailValue, int mode)
     {
         double downscale = Math.Min(1.0, 850.0 / Math.Max(original.Width, original.Height));
         int w = Math.Max(5, (int)Math.Round(original.Width * downscale));
@@ -293,60 +312,296 @@ public sealed class MainForm : Form
         using (Graphics workGraphics = Graphics.FromImage(work))
         {
             workGraphics.Clear(Color.White);
+            workGraphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
             workGraphics.DrawImage(original, new Rectangle(0, 0, w, h));
         }
-        float[] mask = RunSegmentation(work, modelFile);
-        // 先对 AI 概率掩膜做轻度平滑，降低主体边缘的锯齿和小孔洞。
-        float[] softenedMask = SmoothMask(mask, w, h);
-        bool[] foreground = new bool[w * h];
-        float maskThreshold = 0.58f - (detailValue - 20) * (0.20f / 75f);
-        for (int i = 0; i < foreground.Length; i++) foreground[i] = softenedMask[i] >= maskThreshold;
-        // 过滤 AI 分割产生的小孤岛，避免背景噪声变成独立线稿。
-        RemoveTinyComponents(foreground, w, h, Math.Max(35, 100 - detailValue / 2));
 
         byte[] gray = ReadGray(work);
-        byte[] smooth = SmoothGray(gray, w, h);
-        bool[] edge = new bool[w * h];
-        // 提高内部纹理边缘的门槛：优先画主体结构，而不是衣服/毛发/阴影里的细碎纹理。
-        int gradientThreshold = 390 - detailValue * 2;
-        for (int y = 1; y < h - 1; y++)
-        for (int x = 1; x < w - 1; x++)
+        List<List<Point>> paths;
+        if (mode == 0)
         {
-            int i = y * w + x;
-            if (!foreground[i]) continue;
-            bool boundary = false;
-            int insideNeighbors = 0;
+            // 描边模式：AI 主体掩膜限制照片边缘范围，Canny 保留主要结构边缘。
+            float[] mask = RunSegmentation(work, modelFile);
+            float[] softenedMask = SmoothMask(mask, w, h);
+            bool[] foreground = new bool[w * h];
+            float maskThreshold = 0.56f - (detailValue - 20) * (0.16f / 75f);
+            for (int i = 0; i < foreground.Length; i++) foreground[i] = softenedMask[i] >= maskThreshold;
+            RemoveTinyComponents(foreground, w, h, Math.Max(30, 85 - detailValue / 2));
+
+            byte[] blurred = GaussianBlurGray(gray, w, h);
+            bool[] edge = CannyEdges(blurred, w, h, detailValue);
+            // 将主体外轮廓并入 Canny 结果，避免主体轮廓因为局部低对比而缺失。
+            for (int y = 1; y < h - 1; y++)
+            for (int x = 1; x < w - 1; x++)
+            {
+                int i = y * w + x;
+                if (!foreground[i]) { edge[i] = false; continue; }
+                bool boundary = false;
+                for (int dy = -1; dy <= 1 && !boundary; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                    if (!foreground[(y + dy) * w + x + dx]) { boundary = true; break; }
+                if (boundary) edge[i] = true;
+            }
+            RemoveTinyComponents(edge, w, h, Math.Max(5, 10 - detailValue / 20));
+            paths = TraceGraphPaths(edge, w, h)
+                .Where(p => p.Count >= 5 && PathLength(p) >= Math.Max(12, 17 - detailValue * 0.045))
+                .Select(p => SimplifyPath(p, detailValue >= 75 ? 1.35 : 1.8))
+                .Select(SmoothCurvePath)
+                .Where(p => p.Count >= 2)
+                .OrderByDescending(PathLength)
+                .ToList();
+        }
+        else
+        {
+            // 单线模式：Otsu 自动阈值 + 连通域清理 + Zhang-Suen 骨架化。
+            int threshold = CalculateOtsuThreshold(gray);
+            bool[] binary = new bool[w * h];
+            for (int i = 0; i < binary.Length; i++) binary[i] = gray[i] < threshold;
+            RemoveTinyComponents(binary, w, h, Math.Max(3, 7 - detailValue / 25));
+            // 实心大色块会产生冗长的内部骨架；先识别过大的实心区域并清除，
+            // 让该模式主要处理线稿和轮廓，而不是把整片黑色区域画成蜘蛛网。
+            RemoveSolidBlobs(binary, w, h, Math.Max(180, (w * h) / 90));
+            ThinBinaryImage(binary, w, h);
+            RemoveTinyComponents(binary, w, h, Math.Max(4, 7 - detailValue / 30));
+            paths = TraceGraphPaths(binary, w, h)
+                .Where(p => p.Count >= 4 && PathLength(p) >= Math.Max(8, 10 - detailValue * 0.02))
+                .Select(p => SimplifyPath(p, 1.25))
+                .Select(SmoothCurvePath)
+                .Where(p => p.Count >= 2)
+                .OrderByDescending(PathLength)
+                .ToList();
+        }
+
+        return new StrokeResult { Strokes = paths, Width = w, Height = h };
+    }
+
+    private static byte[] GaussianBlurGray(byte[] gray, int width, int height)
+    {
+        int[] kernel = { 1, 4, 6, 4, 1 };
+        byte[] temp = new byte[gray.Length];
+        byte[] output = new byte[gray.Length];
+        for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            int sum = 0, weight = 0;
+            for (int k = -2; k <= 2; k++)
+            {
+                int xx = Math.Clamp(x + k, 0, width - 1);
+                sum += gray[y * width + xx] * kernel[k + 2]; weight += kernel[k + 2];
+            }
+            temp[y * width + x] = (byte)(sum / weight);
+        }
+        for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            int sum = 0, weight = 0;
+            for (int k = -2; k <= 2; k++)
+            {
+                int yy = Math.Clamp(y + k, 0, height - 1);
+                sum += temp[yy * width + x] * kernel[k + 2]; weight += kernel[k + 2];
+            }
+            output[y * width + x] = (byte)(sum / weight);
+        }
+        return output;
+    }
+
+    private static bool[] CannyEdges(byte[] gray, int width, int height, int detailValue)
+    {
+        int count = width * height;
+        float[] magnitude = new float[count];
+        byte[] direction = new byte[count];
+        for (int y = 1; y < height - 1; y++)
+        for (int x = 1; x < width - 1; x++)
+        {
+            int i = y * width + x;
+            int gx = -gray[i - width - 1] + gray[i - width + 1]
+                   - 2 * gray[i - 1] + 2 * gray[i + 1]
+                   - gray[i + width - 1] + gray[i + width + 1];
+            int gy = -gray[i - width - 1] - 2 * gray[i - width] - gray[i - width + 1]
+                   + gray[i + width - 1] + 2 * gray[i + width] + gray[i + width + 1];
+            magnitude[i] = MathF.Sqrt(gx * gx + gy * gy);
+            double angle = Math.Atan2(gy, gx) * 180.0 / Math.PI;
+            if (angle < 0) angle += 180;
+            direction[i] = angle < 22.5 || angle >= 157.5 ? (byte)0
+                : angle < 67.5 ? (byte)1 : angle < 112.5 ? (byte)2 : (byte)3;
+        }
+
+        float[] thin = new float[count];
+        for (int y = 1; y < height - 1; y++)
+        for (int x = 1; x < width - 1; x++)
+        {
+            int i = y * width + x;
+            float a, b;
+            switch (direction[i])
+            {
+                case 0: a = magnitude[i - 1]; b = magnitude[i + 1]; break;
+                case 1: a = magnitude[i - width + 1]; b = magnitude[i + width - 1]; break;
+                case 2: a = magnitude[i - width]; b = magnitude[i + width]; break;
+                default: a = magnitude[i - width - 1]; b = magnitude[i + width + 1]; break;
+            }
+            if (magnitude[i] >= a && magnitude[i] >= b) thin[i] = magnitude[i];
+        }
+
+        float high = 105f - detailValue * 0.48f;
+        float low = high * 0.42f;
+        bool[] result = new bool[count];
+        bool[] weak = new bool[count];
+        var queue = new Queue<int>();
+        for (int i = 0; i < count; i++)
+        {
+            if (thin[i] >= high) { result[i] = true; queue.Enqueue(i); }
+            else if (thin[i] >= low) weak[i] = true;
+        }
+        while (queue.Count > 0)
+        {
+            int p = queue.Dequeue();
+            int x = p % width, y = p / width;
             for (int dy = -1; dy <= 1; dy++)
             for (int dx = -1; dx <= 1; dx++)
             {
                 if (dx == 0 && dy == 0) continue;
-                if (foreground[(y + dy) * w + x + dx]) insideNeighbors++;
-                else boundary = true;
+                int nx = x + dx, ny = y + dy;
+                if (nx < 1 || ny < 1 || nx >= width - 1 || ny >= height - 1) continue;
+                int ni = ny * width + nx;
+                if (weak[ni] && !result[ni]) { result[ni] = true; queue.Enqueue(ni); }
             }
-            if (boundary) { edge[i] = true; continue; }
-            if (insideNeighbors < 7) continue;
-            int gx = -smooth[i - w - 1] + smooth[i - w + 1]
-                   - 2 * smooth[i - 1] + 2 * smooth[i + 1]
-                   - smooth[i + w - 1] + smooth[i + w + 1];
-            int gy = -smooth[i - w - 1] - 2 * smooth[i - w] - smooth[i - w + 1]
-                   + smooth[i + w - 1] + 2 * smooth[i + w] + smooth[i + w + 1];
-            edge[i] = gx * gx + gy * gy > gradientThreshold * gradientThreshold;
+        }
+        return result;
+    }
+
+    private static int CalculateOtsuThreshold(byte[] gray)
+    {
+        int[] hist = new int[256];
+        foreach (byte value in gray) hist[value]++;
+        long totalSum = 0;
+        for (int i = 0; i < 256; i++) totalSum += (long)i * hist[i];
+        long backgroundSum = 0;
+        int backgroundWeight = 0;
+        double bestVariance = -1;
+        int threshold = 127;
+        int total = gray.Length;
+        for (int t = 0; t < 256; t++)
+        {
+            backgroundWeight += hist[t];
+            if (backgroundWeight == 0) continue;
+            int foregroundWeight = total - backgroundWeight;
+            if (foregroundWeight == 0) break;
+            backgroundSum += (long)t * hist[t];
+            double meanB = backgroundSum / (double)backgroundWeight;
+            double meanF = (totalSum - backgroundSum) / (double)foregroundWeight;
+            double variance = (double)backgroundWeight * foregroundWeight * (meanB - meanF) * (meanB - meanF);
+            if (variance > bestVariance) { bestVariance = variance; threshold = t; }
+        }
+        return threshold;
+    }
+
+    private static void RemoveSolidBlobs(bool[] image, int width, int height, int maxArea)
+    {
+        bool[] seen = new bool[image.Length];
+        var queue = new Queue<int>();
+        var component = new List<int>();
+        for (int i = 0; i < image.Length; i++)
+        {
+            if (!image[i] || seen[i]) continue;
+            queue.Clear(); component.Clear(); queue.Enqueue(i); seen[i] = true;
+            int minX = width, minY = height, maxX = 0, maxY = 0;
+            while (queue.Count > 0)
+            {
+                int p = queue.Dequeue(); component.Add(p);
+                int x = p % width, y = p / width;
+                minX = Math.Min(minX, x); minY = Math.Min(minY, y);
+                maxX = Math.Max(maxX, x); maxY = Math.Max(maxY, y);
+                for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    if (dx == 0 && dy == 0) continue;
+                    int nx = x + dx, ny = y + dy;
+                    if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+                    int ni = ny * width + nx;
+                    if (image[ni] && !seen[ni]) { seen[ni] = true; queue.Enqueue(ni); }
+                }
+            }
+            int boxArea = Math.Max(1, (maxX - minX + 1) * (maxY - minY + 1));
+            double density = component.Count / (double)boxArea;
+            // 只移除面积大且填充度很高的实心块，不误删细长的连续线稿。
+            if (component.Count > maxArea && density > 0.62)
+                foreach (int p in component) image[p] = false;
+        }
+    }
+
+    private static List<List<Point>> TraceGraphPaths(bool[] image, int width, int height)
+    {
+        var result = new List<List<Point>>();
+        var visited = new HashSet<long>();
+        List<int> Neighbors(int index)
+        {
+            var list = new List<int>(8);
+            int x = index % width, y = index / width;
+            for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                if (dx == 0 && dy == 0) continue;
+                int nx = x + dx, ny = y + dy;
+                if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+                int ni = ny * width + nx;
+                if (!image[ni]) continue;
+                // 避免 2x2 邻接像素的对角线捷径，减少重复路径和交叉处碎段。
+                if (dx != 0 && dy != 0 && (image[y * width + nx] || image[ny * width + x])) continue;
+                list.Add(ni);
+            }
+            return list;
+        }
+        long Key(int a, int b)
+        {
+            int lo = Math.Min(a, b), hi = Math.Max(a, b);
+            return ((long)lo << 32) | (uint)hi;
+        }
+        double Straightness(int previous, int current, int next)
+        {
+            double ax = current % width - previous % width;
+            double ay = current / width - previous / width;
+            double bx = next % width - current % width;
+            double by = next / width - current / width;
+            double al = Math.Sqrt(ax * ax + ay * ay), bl = Math.Sqrt(bx * bx + by * by);
+            return al < 0.001 || bl < 0.001 ? -1 : (ax * bx + ay * by) / (al * bl);
+        }
+        void Walk(int start, int first)
+        {
+            var path = new List<Point> { new(start % width, start / width) };
+            int previous = start, current = first;
+            visited.Add(Key(previous, current));
+            path.Add(new Point(current % width, current / width));
+            int guard = image.Length;
+            while (guard-- > 0)
+            {
+                var candidates = Neighbors(current).Where(n => n != previous && !visited.Contains(Key(current, n))).ToList();
+                if (candidates.Count == 0) break;
+                int next = candidates.OrderByDescending(n => Straightness(previous, current, n)).First();
+                visited.Add(Key(current, next));
+                previous = current; current = next;
+                path.Add(new Point(current % width, current / width));
+                if (current == start) break;
+            }
+            if (path.Count >= 2) result.Add(path);
         }
 
-        // 先闭合边缘上的 1 像素小缺口，再细化和过滤短碎线。
-        CloseBinaryGaps(edge, w, h);
-        ThinBinaryImage(edge, w, h);
-        RemoveTinyComponents(edge, w, h, Math.Max(14, 38 - detailValue / 5));
-        double minimumStrokeLength = Math.Max(18, 30 - detailValue * 0.12);
-        var paths = TraceContours(edge, w, h)
-            .Where(p => p.Count >= 5 && PathLength(p) >= minimumStrokeLength)
-            .Select(p => SimplifyPath(p, detailValue >= 75 ? 1.1 : 1.6))
-            // 将折线拟合成平滑曲线，并按固定间距重新采样。
-            .Select(SmoothCurvePath)
-            .Where(p => p.Count >= 2)
-            .OrderByDescending(PathLength)
-            .ToList();
-        return new StrokeResult { Strokes = paths, Width = w, Height = h };
+        // 先从端点和交叉点出发；遇到交叉点时优先沿最直的方向继续，减少不必要的断笔。
+        for (int i = 0; i < image.Length; i++)
+        {
+            if (!image[i]) continue;
+            var neighbors = Neighbors(i);
+            if (neighbors.Count == 2) continue;
+            foreach (int next in neighbors)
+                if (!visited.Contains(Key(i, next))) Walk(i, next);
+        }
+        // 最后处理没有端点的闭合环。
+        for (int i = 0; i < image.Length; i++)
+        {
+            if (!image[i]) continue;
+            foreach (int next in Neighbors(i))
+                if (!visited.Contains(Key(i, next))) Walk(i, next);
+        }
+        return result;
     }
 
     private float[] RunSegmentation(Bitmap image, string modelFile)
@@ -770,7 +1025,7 @@ public sealed class MainForm : Form
     private static List<Point> SmoothCurvePath(List<Point> points)
     {
         if (points.Count < 3) return points;
-        const double sampleSpacing = 1.0;
+        const double sampleSpacing = 2.2;
         var output = new List<Point>(points.Count * 3) { points[0] };
 
         bool IsSharp(int index)
@@ -901,9 +1156,9 @@ public sealed class MainForm : Form
         double scale = Math.Min(cw / (double)strokeWidth, ch / (double)strokeHeight);
         double ox = tl.X + 10 + (cw - strokeWidth * scale) / 2.0;
         double oy = tl.Y + 10 + (ch - strokeHeight * scale) / 2.0;
-        int delay = speed.SelectedIndex switch { 0 => 5, 2 => 2, _ => 3 };
-        // 更密集地发送鼠标坐标，降低游戏端把曲线看成折线/直线段的感觉。
-        const double maxMovePixels = 1.5;
+        int delay = speed.SelectedIndex switch { 0 => 6, 2 => 3, _ => 4 };
+        // 使用适中的坐标间距与节奏，避免过密坐标被游戏合并，同时控制总绘制时间。
+        const double maxMovePixels = 2.8;
         const int pressSettleMs = 25;
         const int strokeGapMs = 35;
 
