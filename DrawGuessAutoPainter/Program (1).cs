@@ -550,8 +550,17 @@ public sealed class MainForm : Form
             // 描边模式只提取主体轮廓和主要结构以缩短处理时间；只有混合模式才额外跑细节边缘。
             if (mode == 2)
             {
-                bool[] detailEdges = CannyEdges(gray, w, h, Math.Max(28, detailValue - 8));
-                for (int i = 0; i < edge.Length; i++) edge[i] |= detailEdges[i];
+                bool[] detailEdges = CannyEdges(blurred, w, h, Math.Max(38, detailValue + 2));
+                for (int i = 0; i < edge.Length; i++)
+                {
+                    // 动漫语义分割时不再把头发内部纹理、皮肤阴影全部并入边缘图。
+                    if (animePartLabels != null)
+                    {
+                        byte region = animePartLabels[i];
+                        if (region == 0 || region == 1 || region == 5) continue;
+                    }
+                    edge[i] |= detailEdges[i];
+                }
             }
             // 将主体外轮廓并入 Canny 结果，避免主体轮廓因为局部低对比而缺失。
             for (int y = 1; y < h - 1; y++)
@@ -637,7 +646,7 @@ public sealed class MainForm : Form
         var candidates = input
             .Where(p => p != null && p.Count >= 3 && PathLength(p) >= minLength &&
                 (animePartLabels == null || KeepAnimeRegionStroke(p, animePartLabels, width, height, detailValue)))
-            .Select(p => SimplifyPath(p, tolerance))
+            .Select(p => SmoothCurvePath(SimplifyPath(p, tolerance)))
             .Where(p => p.Count >= 2 && PathLength(p) >= minLength * 0.82)
             .ToList();
         if (candidates.Count <= 420)
@@ -710,22 +719,26 @@ public sealed class MainForm : Form
         double length = PathLength(path);
         // 过滤短小、锯齿状的发区碎片：优先保留能表达完整发束走向的长曲线。
         // 眼睛和嘴部继续保留短线，避免牺牲五官辨识度。
+        // 标签 0 是背景：绝不把背景边缘当作绘画内容。
+        if (region == 0) return false;
         if (region == 1)
         {
-            if (length < (detailValue >= 70 ? 13.0 : 16.0)) return false;
+            // 头发只保留主发束：短碎发、局部高光边缘和纹理不进入画布。
+            if (length < (detailValue >= 70 ? 18.0 : 21.0)) return false;
             double minX = path.Min(p => p.X), maxX = path.Max(p => p.X);
             double minY = path.Min(p => p.Y), maxY = path.Max(p => p.Y);
             double diagonal = Math.Sqrt((maxX - minX) * (maxX - minX) + (maxY - minY) * (maxY - minY));
-            if (diagonal < 5.0 || length / Math.Max(1.0, diagonal) > 3.8) return false;
+            if (diagonal < 8.0 || length / Math.Max(1.0, diagonal) > 3.2) return false;
             return true;
         }
         return region switch
         {
-            2 => length >= 3.2,
-            3 => length >= 3.0,
-            4 or 5 => length >= 5.5,
-            6 => length >= 7.5,
-            _ => length >= 8.0
+            2 => length >= 3.2,   // 眼睛
+            3 => length >= 3.0,   // 嘴部
+            4 => length >= 8.0,   // 脸部轮廓：避免纹理短线
+            5 => length >= 9.0,   // 皮肤：压制阴影碎线
+            6 => length >= 11.0,  // 衣服：只保留主要褶皱/轮廓
+            _ => false
         };
     }
 
