@@ -59,6 +59,15 @@ jobs:
             Write-Host "$($model.Name) SHA256 verified."
           }
 
+          $noticeUrl = "https://huggingface.co/5atoya/asciiartme-models/resolve/main/THIRD_PARTY_NOTICES.txt"
+          $noticePath = Join-Path $modelDir "THIRD_PARTY_NOTICES.txt"
+          curl.exe -L --fail --retry 3 $noticeUrl -o $noticePath
+          if ($LASTEXITCODE -ne 0) { throw "Third-party notices download failed." }
+          $noticeHash = (Get-FileHash $noticePath -Algorithm SHA256).Hash.ToLower()
+          if ($noticeHash -ne "0f9e94847aab0addfd89c34ba9c0f5fd3429d594f99e998503f7129ce388cd52") {
+            throw "Third-party notices SHA256 verification failed."
+          }
+
       - name: Find and publish project
         shell: pwsh
         run: |
