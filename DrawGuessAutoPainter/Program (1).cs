@@ -704,62 +704,197 @@ public sealed class MainForm : Form
     }
 
     private async Task StartDrawing()
+{
+    if (cts != null) return;
+
+    if (source == null || strokes.Count == 0)
     {
-        if (cts != null) return;
-        if (source == null || strokes.Count == 0)
+        MessageBox.Show("请先选择图片并等待 AI 识别完成。");
+        return;
+    }
+
+    if (topLeft == null || bottomRight == null ||
+        bottomRight.Value.X <= topLeft.Value.X ||
+        bottomRight.Value.Y <= topLeft.Value.Y)
+    {
+        MessageBox.Show("请先正确校准画布。");
+        return;
+    }
+
+    // 复制路径，避免绘画过程中 UI 重新生成线稿影响当前任务。
+    var paths = strokes
+        .Where(s => s != null && s.Count >= 2)
+        .Select(s => s.ToArray())
+        .ToArray();
+
+    if (paths.Length == 0)
+    {
+        MessageBox.Show("没有可绘制的有效笔画。");
+        return;
+    }
+
+    var tl = topLeft.Value;
+    var br = bottomRight.Value;
+
+    int cw = br.X - tl.X - 20;
+    int ch = br.Y - tl.Y - 20;
+
+    if (cw <= 0 || ch <= 0 || strokeWidth <= 0 || strokeHeight <= 0)
+    {
+        MessageBox.Show("画布尺寸或线稿尺寸无效，请重新校准。");
+        return;
+    }
+
+    double scale = Math.Min(cw / (double)strokeWidth, ch / (double)strokeHeight);
+    double ox = tl.X + 10 + (cw - strokeWidth * scale) / 2.0;
+    double oy = tl.Y + 10 + (ch - strokeHeight * scale) / 2.0;
+
+    // 不再使用 2ms 的极限间隔。游戏需要时间采样鼠标轨迹。
+    int delay = speed.SelectedIndex switch
+    {
+        0 => 12, // 慢速
+        2 => 5,  // 快速
+        _ => 8   // 正常
+    };
+
+    const double maxMovePixels = 4.0; // 每个鼠标移动采样点最多移动约 4 个屏幕像素
+    const int pressSettleMs = 25;
+    const int strokeGapMs = 35;
+
+    cts = new CancellationTokenSource();
+    CancellationToken token = cts.Token;
+    paused = false;
+    pauseGate.Set();
+
+    Hide();
+
+    bool leftButtonDown = false;
+
+    void SetLeftButton(bool down)
+    {
+        if (down == leftButtonDown) return;
+
+        mouse_event(
+            down ? MOUSE_DOWN : MOUSE_UP,
+            0, 0, 0, UIntPtr.Zero);
+
+        leftButtonDown = down;
+    }
+
+    async Task CheckPauseAsync(Point resumePosition)
+    {
+        token.ThrowIfCancellationRequested();
+
+        if (!pauseGate.IsSet)
         {
-            MessageBox.Show("请先选择图片并等待 AI 识别完成。"); return;
-        }
-        if (topLeft == null || bottomRight == null || bottomRight.Value.X <= topLeft.Value.X || bottomRight.Value.Y <= topLeft.Value.Y)
-        {
-            MessageBox.Show("请先正确校准画布。"); return;
-        }
-        var paths = strokes.Select(s => s.ToArray()).ToArray();
-        var tl = topLeft.Value; var br = bottomRight.Value;
-        int cw = br.X - tl.X - 20, ch = br.Y - tl.Y - 20;
-        double scale = Math.Min(cw / (double)strokeWidth, ch / (double)strokeHeight);
-        double ox = tl.X + 10 + (cw - strokeWidth * scale) / 2;
-        double oy = tl.Y + 10 + (ch - strokeHeight * scale) / 2;
-        int delay = speed.SelectedIndex switch { 0 => 12, 2 => 2, _ => 5 };
-        cts = new CancellationTokenSource();
-        CancellationToken token = cts.Token;
-        paused = false; pauseGate.Set(); Hide();
-        try
-        {
-            await Task.Run(async () =>
-            {
-                await Task.Delay(4000, token);
-                foreach (var path in paths)
-                {
-                    token.ThrowIfCancellationRequested(); pauseGate.Wait(token);
-                    for (int i = 0; i < path.Length; i++)
-                    {
-                        token.ThrowIfCancellationRequested(); pauseGate.Wait(token);
-                        int x = (int)(ox + path[i].X * scale);
-                        int y = (int)(oy + path[i].Y * scale);
-                        SetCursorPos(x, y);
-                        if (i == 0) mouse_event(MOUSE_DOWN, 0, 0, 0, UIntPtr.Zero);
-                        await Task.Delay(delay, token);
-                    }
-                    mouse_event(MOUSE_UP, 0, 0, 0, UIntPtr.Zero);
-                }
-            }, token);
-            status.Text = "状态：绘制完成";
-        }
-        catch (OperationCanceledException) { status.Text = "状态：已停止"; }
-        catch (Exception ex) { status.Text = "状态：绘画出错：" + ex.Message; }
-        finally
-        {
-            mouse_event(MOUSE_UP, 0, 0, 0, UIntPtr.Zero);
-            Show(); WindowState = FormWindowState.Normal; Activate();
-            cts?.Dispose(); cts = null; paused = false; pauseGate.Set();
+            // 暂停时先抬笔，避免游戏一直处于绘画状态。
+            SetLeftButton(false);
+
+            pauseGate.Wait(token);
+            token.ThrowIfCancellationRequested();
+
+            // 继续时回到暂停位置，再重新落笔。
+            SetCursorPos(resumePosition.X, resumePosition.Y);
+            await Task.Delay(pressSettleMs, token);
+            SetLeftButton(true);
+            await Task.Delay(pressSettleMs, token);
         }
     }
 
-    private void StopDrawing()
+    try
     {
-        try { cts?.Cancel(); } catch (ObjectDisposedException) { }
-        pauseGate.Set();
+        await Task.Run(async () =>
+        {
+            await Task.Delay(4000, token);
+
+            foreach (var path in paths)
+            {
+                token.ThrowIfCancellationRequested();
+                pauseGate.Wait(token);
+                token.ThrowIfCancellationRequested();
+
+                // 计算这一笔的起点，并在不按下鼠标时移动过去。
+                Point first = new(
+                    (int)Math.Round(ox + path[0].X * scale),
+                    (int)Math.Round(oy + path[0].Y * scale));
+
+                SetLeftButton(false);
+                SetCursorPos(first.X, first.Y);
+                await Task.Delay(pressSettleMs, token);
+
+                // 一笔只按下一次，直到整条路径结束才抬起。
+                SetLeftButton(true);
+                await Task.Delay(pressSettleMs, token);
+
+                Point previous = first;
+
+                for (int i = 1; i < path.Length; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+
+                    Point target = new(
+                        (int)Math.Round(ox + path[i].X * scale),
+                        (int)Math.Round(oy + path[i].Y * scale));
+
+                    double dx = target.X - previous.X;
+                    double dy = target.Y - previous.Y;
+                    double distance = Math.Sqrt(dx * dx + dy * dy);
+
+                    int steps = Math.Max(1, (int)Math.Ceiling(distance / maxMovePixels));
+
+                    for (int step = 1; step <= steps; step++)
+                    {
+                        token.ThrowIfCancellationRequested();
+
+                        double t = step / (double)steps;
+                        Point current = new(
+                            (int)Math.Round(previous.X + dx * t),
+                            (int)Math.Round(previous.Y + dy * t));
+
+                        await CheckPauseAsync(current);
+
+                        // 关键：先移动，再等待；整个笔画期间左键保持按下。
+                        SetCursorPos(current.X, current.Y);
+                        await Task.Delay(delay, token);
+                    }
+
+                    previous = target;
+                }
+
+                // 当前笔画彻底结束，明确抬笔。
+                SetLeftButton(false);
+                await Task.Delay(strokeGapMs, token);
+            }
+        }, token);
+
+        status.Text = "状态：绘制完成";
+    }
+    catch (OperationCanceledException)
+    {
+        status.Text = "状态：已停止";
+    }
+    catch (Exception ex)
+    {
+        status.Text = "状态：绘画出错：" + ex.Message;
+    }
+    finally
+    {
+        // 无论正常结束、异常、F9 停止，都强制释放鼠标左键。
+        try { SetLeftButton(false); }
+        catch
+        {
+            mouse_event(MOUSE_UP, 0, 0, 0, UIntPtr.Zero);
+        }
+
         mouse_event(MOUSE_UP, 0, 0, 0, UIntPtr.Zero);
+
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+
+        cts?.Dispose();
+        cts = null;
+        paused = false;
+        pauseGate.Set();
     }
 }
