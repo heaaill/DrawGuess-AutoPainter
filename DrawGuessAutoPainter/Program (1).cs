@@ -535,6 +535,7 @@ public sealed class MainForm : Form
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "DrawGuessAutoPainter");
         string python = Path.Combine(appRoot, "Python311", "python.exe");
+        Directory.CreateDirectory(appRoot);
         string readyMarker = Path.Combine(appRoot, "generator.ready");
         string setupScript = Path.Combine(AppContext.BaseDirectory, "AI", "setup_generator.ps1");
         string workerScript = Path.Combine(AppContext.BaseDirectory, "AI", "generate_image.py");
