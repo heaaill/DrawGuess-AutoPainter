@@ -2,7 +2,7 @@ name: Build Windows EXE
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/path-planner-v2]
   workflow_dispatch:
 
 concurrency:
