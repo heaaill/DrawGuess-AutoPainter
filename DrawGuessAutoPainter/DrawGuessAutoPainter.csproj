@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.23.2" />
+    <PackageReference Include="OpenCvSharp4.Windows" Version="4.14.0.20261127" />
   </ItemGroup>
 
   <ItemGroup>
