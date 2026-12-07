@@ -530,7 +530,7 @@ public sealed class MainForm : Form
                     continue;
                 combined.Add(mapped);
             }
-            combined = OrderStrokesByLayers(combined, baseResult.Width, baseResult.Height);
+            // 不再全局重排：列表前半段必须完整画完单线底稿，后半段才补描边。
             return new StrokeResult { Strokes = combined, Width = baseResult.Width, Height = baseResult.Height };
         }
         // 单线模式保留更高的输入分辨率，减少放大画布时五官和发丝细节丢失；
