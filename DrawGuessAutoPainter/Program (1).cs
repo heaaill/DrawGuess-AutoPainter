@@ -558,7 +558,15 @@ public sealed class MainForm : Form
                     appRoot,
                     "安装文生图运行环境");
                 if (setupCode != 0 || !File.Exists(readyMarker))
-                    throw new InvalidOperationException("本地 AI 运行环境安装失败。请检查网络后重试。");
+                {
+                    string logPath = Path.Combine(appRoot, "install.log");
+                    string details = File.Exists(logPath)
+                        ? string.Join(Environment.NewLine, File.ReadAllLines(logPath).TakeLast(18))
+                        : "没有生成安装日志。";
+                    throw new InvalidOperationException(
+                        "本地 AI 运行环境安装失败（退出代码：" + setupCode + "）。\n\n" +
+                        "详细日志位置： " + logPath + "\n\n" + details);
+                }
             }
 
             if (!File.Exists(workerScript))
