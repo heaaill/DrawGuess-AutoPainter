@@ -678,6 +678,17 @@ public sealed class MainForm : Form
                 .ToList();
         }
 
+        // 动漫眼睛独立精修：只在眼睛语义掩膜内重新提取虹膜/眼眶边缘，
+        // 并与现有路径做覆盖去重，避免把整张图的细节一起加密。
+        if (animePartLabels != null)
+        {
+            try
+            {
+                AddAnimeEyeRefinementPaths(paths, gray, animePartLabels, w, h, detailValue);
+            }
+            catch { /* 局部精修失败时保留原始识别结果 */ }
+        }
+
         // 日漫中等细节：保留主体轮廓，同时按空间区域分配内部细节，
         // 避免旧版“全图只留 155/210 笔”把眼睛、发束和衣褶等短线一并删掉。
         paths = SimplifySketchPaths(paths, w, h, mode, detailValue, animePartLabels);
@@ -793,6 +804,67 @@ public sealed class MainForm : Form
         return selected.OrderByDescending(PathLength).ToList();
     }
 
+    // 眼睛专用补充通道：Canny 只在模型标出的眼睛区域运行，
+    // 让虹膜边缘/眼眶细节有独立阈值，不会增加头发、衣服和背景的碎线。
+    private static void AddAnimeEyeRefinementPaths(
+        List<List<Point>> paths, byte[] gray, byte[] labels, int width, int height, int detailValue)
+    {
+        if (gray.Length != width * height || labels.Length != gray.Length) return;
+        bool hasEyePixels = labels.Any(label => label == 2);
+        if (!hasEyePixels) return;
+
+        byte[] blurred = GaussianBlurGray(gray, width, height);
+        bool[] eyeEdges = CannyEdges(blurred, width, height, Math.Max(28, detailValue - 12));
+        for (int i = 0; i < eyeEdges.Length; i++)
+            eyeEdges[i] = eyeEdges[i] && labels[i] == 2;
+
+        CloseBinaryGaps(eyeEdges, width, height);
+        RemoveTinyComponents(eyeEdges, width, height, detailValue >= 70 ? 3 : 4);
+
+        var existing = new bool[width * height];
+        foreach (var path in paths)
+            MarkStrokeNeighborhood(existing, width, height, path, 2);
+
+        var eyePaths = TraceGraphPaths(eyeEdges, width, height)
+            .Where(path => path.Count >= 3)
+            .Select(path => SimplifyPath(path, 0.85))
+            .Select(SmoothCurvePath)
+            .Where(path =>
+            {
+                if (path.Count < 2) return false;
+                double length = PathLength(path);
+                double minX = path.Min(p => p.X), maxX = path.Max(p => p.X);
+                double minY = path.Min(p => p.Y), maxY = path.Max(p => p.Y);
+                double diagonal = Math.Sqrt(Math.Pow(maxX - minX, 2) + Math.Pow(maxY - minY, 2));
+                return length >= 4.0 && length <= 110.0 && diagonal >= 2.5;
+            })
+            .ToList();
+
+        foreach (var path in eyePaths)
+        {
+            if (!IsMostlyCoveredByBase(path, existing, width, height))
+            {
+                paths.Add(path);
+                MarkStrokeNeighborhood(existing, width, height, path, 2);
+            }
+        }
+    }
+
+    // 小型闭合轮廓常见于耳饰、扣环、发饰和项链连接环。
+    // 只对脸/皮肤/衣服语义区域开放，且要求有实际尺寸和闭合形态，避免保留单个噪点。
+    private static bool IsCompactAccessoryStroke(List<Point> path, double length)
+    {
+        if (path.Count < 6 || length < 7.5) return false;
+        double minX = path.Min(p => p.X), maxX = path.Max(p => p.X);
+        double minY = path.Min(p => p.Y), maxY = path.Max(p => p.Y);
+        double width = maxX - minX, height = maxY - minY;
+        double diagonal = Math.Sqrt(width * width + height * height);
+        if (diagonal < 4.0 || diagonal > 34.0) return false;
+        double closure = DistanceSquared(path[0], path[^1]);
+        return closure <= Math.Max(16.0, length * length * 0.04) &&
+               length / Math.Max(1.0, diagonal) <= 5.5;
+    }
+
     // 7 类标签：0 背景、1 头发、2 眼睛、3 嘴部、4 脸部、5 皮肤、6 衣服。
     // 发区压制短碎边缘，眼睛/嘴部保留更短的线，衣服只保留主要结构线。
     private static bool KeepAnimeRegionStroke(List<Point> path, byte[] labels, int width, int height, int detailValue, bool hairOnly = false)
@@ -834,6 +906,9 @@ public sealed class MainForm : Form
         bool compactLoop = path.Count >= 5 &&
             DistanceSquared(path[0], path[^1]) <= Math.Max(9.0, length * length * 0.025) &&
             diagonalSize >= 2.0;
+        bool accessoryLoop = (region == 4 || region == 5 || region == 6) &&
+            IsCompactAccessoryStroke(path, length);
+        if (accessoryLoop) return true;
         return region switch
         {
             2 => compactLoop ? length >= 5.0 : length >= 4.0 && tortuosity <= 3.6, // 眼睛：减少瞳孔碎线
