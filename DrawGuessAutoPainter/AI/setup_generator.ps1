@@ -10,8 +10,8 @@ if (-not (Test-Path $python)) {
     Write-Output "正在下载 Python 3.11 运行环境..."
     Invoke-WebRequest -Uri $url -OutFile $installer
     Write-Output "正在安装本地 Python..."
-    $args = @("/quiet", "InstallAllUsers=0", "Include_launcher=0", "Include_pip=1", "Include_test=0", "PrependPath=0", "Shortcuts=0", "TargetDir=`"$pythonDir`"")
-    $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
+    $installerArgs = @("/quiet", "InstallAllUsers=0", "Include_launcher=0", "Include_pip=1", "Include_test=0", "PrependPath=0", "Shortcuts=0", "TargetDir=`"$pythonDir`"")
+    $p = Start-Process -FilePath $installer -ArgumentList $installerArgs -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "Python 安装失败，退出代码：$($p.ExitCode)" }
 }
 if (-not (Test-Path $python)) { throw "没有找到 Python：$python" }
@@ -20,7 +20,7 @@ Write-Output "正在安装 NVIDIA CUDA 版 PyTorch（安装包较大，请保持
 & $python -m pip install --upgrade pip
 if ($LASTEXITCODE -ne 0) { throw "pip 更新失败" }
 
-& $python -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
+& $python -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://pypi.org/simple --extra-index-url https://download.pytorch.org/whl/cu124
 if ($LASTEXITCODE -ne 0) { throw "CUDA 版 PyTorch 安装失败" }
 
 Write-Output "正在安装 Stable Diffusion 文生图组件..."
