@@ -507,14 +507,19 @@ public sealed class MainForm : Form
 
     private StrokeResult GenerateStrokes(Bitmap original, string modelFile, int detailValue, int mode)
     {
-        double downscale = Math.Min(1.0, 800.0 / Math.Max(original.Width, original.Height));
+        // 单线模式保留更高的输入分辨率，减少放大画布时五官和发丝细节丢失；
+        // 其他模式也小幅提高分辨率，但控制上限以兼顾处理速度和内存。
+        int maxProcessingSide = mode == 1 ? 1400 : 1000;
+        double downscale = Math.Min(1.0, maxProcessingSide / (double)Math.Max(original.Width, original.Height));
         int w = Math.Max(5, (int)Math.Round(original.Width * downscale));
         int h = Math.Max(5, (int)Math.Round(original.Height * downscale));
         using var work = new Bitmap(w, h, PixelFormat.Format32bppArgb);
         using (Graphics workGraphics = Graphics.FromImage(work))
         {
             workGraphics.Clear(Color.White);
-            workGraphics.InterpolationMode = InterpolationMode.Bilinear;
+            workGraphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            workGraphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            workGraphics.SmoothingMode = SmoothingMode.HighQuality;
             workGraphics.DrawImage(original, new Rectangle(0, 0, w, h));
         }
 
@@ -1858,7 +1863,9 @@ public sealed class MainForm : Form
         int penUpTransitionMs = selectedSpeed switch { 0 => 8, 1 => 6, 2 => 4, _ => 3 };
         int moveBatchSize = 1;
         int moveBatchDelayMs = selectedSpeed switch { 0 => 8, 1 => 5, 2 => 3, _ => 2 };
-        double screenSampleSpacing = selectedSpeed switch { 0 => 4.0, 1 => 4.8, 2 => 5.4, _ => 6.0 };
+        // 适当加密屏幕轨迹采样，减少大画布上曲线拐角和小细节被跨过的情况。
+        // 仍按速度档控制事件数量，极速档不会骤然产生过密轨迹。
+        double screenSampleSpacing = selectedSpeed switch { 0 => 3.4, 1 => 3.8, 2 => 4.2, _ => 4.6 };
 
         cts = new CancellationTokenSource();
         CancellationToken token = cts.Token;
