@@ -1120,7 +1120,7 @@ public sealed class MainForm : Form
         System.Runtime.InteropServices.Marshal.Copy(gray, 0, source.Data, gray.Length);
         using var adaptive = new OpenCvSharp.Mat();
         using var kernel = OpenCvSharp.Cv2.GetStructuringElement(
-            OpenCvSharp.MorphShapes.Close, new OpenCvSharp.Size(3, 3));
+            OpenCvSharp.MorphShapes.Ellipse, new OpenCvSharp.Size(3, 3));
 
         // 高斯自适应阈值适合处理头发局部明暗变化；轻微闭运算连接被高光切断的发束边缘。
         OpenCvSharp.Cv2.AdaptiveThreshold(
