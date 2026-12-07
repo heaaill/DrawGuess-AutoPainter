@@ -1,5 +1,6 @@
 import argparse
 import os
+import random
 import sys
 import traceback
 from pathlib import Path
@@ -64,7 +65,8 @@ def main():
     negative = "模糊，低质量，变形，重复主体，多余肢体，文字，水印，杂乱背景"
 
     generator_device = "cuda" if is_cuda else "cpu"
-    generator = torch.Generator(device=generator_device).manual_seed(20261207)
+    seed = random.SystemRandom().randint(0, 2**31 - 1)
+    generator = torch.Generator(device=generator_device).manual_seed(seed)
     pipe = create_pipeline()
 
     try:
@@ -90,7 +92,7 @@ def main():
         torch.cuda.empty_cache()
         pipe = create_pipeline()
         pipe.enable_sequential_cpu_offload()
-        generator = torch.Generator(device="cpu").manual_seed(20261207)
+        generator = torch.Generator(device="cpu").manual_seed(seed)
         result = pipe(
             prompt,
             negative_prompt=negative,
