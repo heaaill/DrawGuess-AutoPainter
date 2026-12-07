@@ -658,8 +658,8 @@ public sealed class MainForm : Form
         }
         else
         {
-            // 单线模式若使用动漫模型，也启用动漫部位分割；仅用于识别头发主发束，
-            // 不改变单线模式原有的脸部、五官、身体线条提取方式。
+            // 单线模式启用动漫部位分割：头发、脸部、眼睛、嘴部、皮肤分别筛选，
+            // 避免脸部阴影纹理与铅笔交叉线覆盖五官。
             if (modelFile.Equals("anime.onnx", StringComparison.OrdinalIgnoreCase))
             {
                 try { animePartLabels = RunAnimePartSegmentation(work); }
@@ -768,7 +768,7 @@ public sealed class MainForm : Form
 
         var candidates = input
             .Where(p => p != null && p.Count >= 3 && PathLength(p) >= minLength &&
-                (animePartLabels == null || KeepAnimeRegionStroke(p, animePartLabels, width, height, detailValue, hairOnly: mode == 1)))
+                (animePartLabels == null || KeepAnimeRegionStroke(p, animePartLabels, width, height, detailValue, hairOnly: false)))
             .Select(p => SmoothCurvePath(SimplifyPath(p, tolerance)))
             .Where(p => p.Count >= 2 && PathLength(p) >= minLength * 0.82)
             .ToList();
@@ -901,7 +901,8 @@ public sealed class MainForm : Form
         int region = 0;
         for (int i = 1; i < votes.Length; i++) if (votes[i] > votes[region]) region = i;
         double length = PathLength(path);
-        // 单线模式只对头发做额外筛选；其他部位完全沿用原来的提取结果。
+        // 动漫单线模式对所有语义区域做筛选：眼睛/嘴部保留关键短线，
+        // 脸部与皮肤压制阴影纹理，衣服保留结构；不能只过滤头发而放任脸部噪声。
         if (hairOnly && region != 1) return true;
         // 过滤短小、锯齿状的发区碎片：优先保留能表达完整发束走向的长曲线。
         // 眼睛和嘴部继续保留短线，避免牺牲五官辨识度。
@@ -933,8 +934,8 @@ public sealed class MainForm : Form
         {
             2 => compactLoop ? length >= 5.0 : length >= 4.0 && tortuosity <= 3.6, // 眼睛：减少瞳孔碎线
             3 => length >= 3.5,   // 嘴部
-            4 => length >= 8.0,   // 脸部轮廓：避免纹理短线
-            5 => length >= 9.0,   // 皮肤：压制阴影碎线
+            4 => length >= 12.0 && tortuosity <= 2.45, // 脸部只留较长、平顺的轮廓，过滤鼻梁/脸颊阴影碎线
+            5 => length >= 13.0 && tortuosity <= 2.35, // 皮肤区域强力压制铅笔阴影与交叉纹理
             6 => compactLoop ? length >= 5.5 : length >= 9.0, // 饰品环优先保留，衣褶仍过滤碎线
             _ => false
         };
