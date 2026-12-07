@@ -586,8 +586,13 @@ public sealed class MainForm : Form
             sourcePreview.Image?.Dispose();
             sourcePreview.Image = new Bitmap(source);
             fileLabel.Text = "AI 预设：" + prompt;
+            strokes = new List<List<Point>>();
+            linePreview.Image?.Dispose();
+            linePreview.Image = null;
             await GenerateAsync();
-            status.Text = "状态：AI 预设已生成，线稿预览完成；检查效果后点击“开始绘制”。";
+            status.Text = strokes.Count > 0
+                ? "状态：AI 预设已生成，线稿预览完成；检查效果后点击“开始绘制”。"
+                : "状态：彩色预设已生成，但线稿识别未成功；请调整描述或图片风格后重试。";
         }
         catch (Exception ex)
         {
