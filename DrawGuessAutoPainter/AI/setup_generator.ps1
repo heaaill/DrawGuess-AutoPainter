@@ -29,7 +29,7 @@ function Invoke-PipWithRetry {
     param([string[]]$PipArgs, [string]$Name)
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         Write-Output "$Name（第 $attempt/3 次尝试）..."
-        & $python @PipArgs 2>&1 | Tee-Object -FilePath $log -Append
+        & $python @PipArgs 2>&1 | ForEach-Object { Write-Output $_ }
         if ($LASTEXITCODE -eq 0) { return }
         Write-Output "$Name 失败，pip 退出代码：$LASTEXITCODE"
         if ($attempt -eq 3) { throw "$Name 连续失败，pip 退出代码：$LASTEXITCODE。详细信息见 $log" }
