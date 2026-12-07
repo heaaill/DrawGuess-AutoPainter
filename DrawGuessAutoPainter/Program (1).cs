@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -156,6 +157,20 @@ public sealed class MainForm : Form
         BorderStyle = BorderStyle.FixedSingle, BackColor = Color.White,
         Margin = new Padding(3, 5, 3, 8)
     };
+    private readonly TextBox promptInput = new()
+    {
+        Width = 440, PlaceholderText = "输入描述，例如：一只白色的鹅，站在草地上",
+        Margin = new Padding(3, 4, 3, 4)
+    };
+    private readonly ComboBox generationStyle = new()
+    {
+        DropDownStyle = ComboBoxStyle.DropDownList, Width = 180
+    };
+    private readonly Button generatePromptButton = new()
+    {
+        Text = "AI生成预设", AutoSize = true
+    };
+    private bool textGenerationBusy;
     private readonly Label fileLabel = new()
     {
         AutoSize = true, Text = "尚未选择图片", MaximumSize = new Size(420, 0)
@@ -235,6 +250,23 @@ public sealed class MainForm : Form
             Text = "AI 主体分割 + 双层边缘提取 → 统一笔画路径 → 预览 → 模拟鼠标绘画",
             AutoSize = true, Margin = new Padding(3, 0, 3, 8)
         });
+
+        content.Controls.Add(new Label
+        {
+            Text = "文字生成预设（本地 AI）：输入描述，先生成彩色图片，再转换成线稿预览",
+            AutoSize = true, Margin = new Padding(3, 7, 3, 2)
+        });
+        var promptRow = NewRow();
+        promptRow.Controls.Add(promptInput);
+        content.Controls.Add(promptRow);
+        var promptOptionsRow = NewRow();
+        promptOptionsRow.Controls.Add(new Label { Text = "生成风格：", AutoSize = true, Padding = new Padding(0, 7, 0, 0) });
+        generationStyle.Items.AddRange(new object[] { "普通彩色插画（默认）", "漫画线稿风格" });
+        generationStyle.SelectedIndex = 0;
+        promptOptionsRow.Controls.Add(generationStyle);
+        promptOptionsRow.Controls.Add(generatePromptButton);
+        content.Controls.Add(promptOptionsRow);
+        generatePromptButton.Click += async (_, _) => await GenerateFromPromptAsync();
 
         var row1 = NewRow();
         var openButton = new Button { Text = "选择图片", AutoSize = true };
@@ -442,6 +474,130 @@ public sealed class MainForm : Form
             }));
         }
         catch (InvalidOperationException) { }
+    }
+
+    private async Task<int> RunGeneratorProcessAsync(string executable, IEnumerable<string> arguments, string workingDirectory, string phase)
+    {
+        var start = new ProcessStartInfo
+        {
+            FileName = executable,
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        foreach (string argument in arguments) start.ArgumentList.Add(argument);
+
+        using var process = new Process { StartInfo = start };
+        if (!process.Start()) throw new InvalidOperationException("无法启动本地 AI 进程。");
+
+        async Task ReadOutputAsync(StreamReader reader)
+        {
+            while (await reader.ReadLineAsync() is string line)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                string message = line.Length > 170 ? line[..170] : line;
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                        BeginInvoke(new Action(() =>
+                        {
+                            if (!IsDisposed && !Disposing)
+                                status.Text = $"状态：{phase} - {message}";
+                        }));
+                }
+                catch (InvalidOperationException) { }
+            }
+        }
+
+        Task stdout = ReadOutputAsync(process.StandardOutput);
+        Task stderr = ReadOutputAsync(process.StandardError);
+        await process.WaitForExitAsync();
+        await Task.WhenAll(stdout, stderr);
+        return process.ExitCode;
+    }
+
+    private async Task GenerateFromPromptAsync()
+    {
+        if (textGenerationBusy) return;
+        string prompt = promptInput.Text.Trim();
+        if (prompt.Length == 0)
+        {
+            MessageBox.Show("请先输入想生成的内容，例如：一只白色的鹅。", "文字生成预设");
+            promptInput.Focus();
+            return;
+        }
+
+        textGenerationBusy = true;
+        generatePromptButton.Enabled = false;
+        string appRoot = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "DrawGuessAutoPainter");
+        string python = Path.Combine(appRoot, "Python311", "python.exe");
+        string readyMarker = Path.Combine(appRoot, "generator.ready");
+        string setupScript = Path.Combine(AppContext.BaseDirectory, "AI", "setup_generator.ps1");
+        string workerScript = Path.Combine(AppContext.BaseDirectory, "AI", "generate_image.py");
+
+        try
+        {
+            if (!File.Exists(readyMarker) || !File.Exists(python))
+            {
+                var choice = MessageBox.Show(
+                    "首次使用需要安装本地文生图运行环境（Python + CUDA 版 PyTorch，额外占用数 GB 空间），" +
+                    "随后还会下载约 5.4GB 的中文绘画模型。整个生成过程在本机运行，首次准备需要联网。\n\n现在开始安装吗？",
+                    "首次准备本地 AI", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (choice != DialogResult.Yes) return;
+                if (!File.Exists(setupScript))
+                    throw new FileNotFoundException("没有找到 AI 安装脚本，请重新下载完整版本。", setupScript);
+
+                int setupCode = await RunGeneratorProcessAsync(
+                    "powershell.exe",
+                    new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", setupScript },
+                    appRoot,
+                    "安装文生图运行环境");
+                if (setupCode != 0 || !File.Exists(readyMarker))
+                    throw new InvalidOperationException("本地 AI 运行环境安装失败。请检查网络后重试。");
+            }
+
+            if (!File.Exists(workerScript))
+                throw new FileNotFoundException("没有找到文生图脚本，请重新下载完整版本。", workerScript);
+
+            string outputDirectory = Path.Combine(appRoot, "Generated");
+            Directory.CreateDirectory(outputDirectory);
+            string outputPath = Path.Combine(outputDirectory, "preset_" + Guid.NewGuid().ToString("N") + ".png");
+            string style = generationStyle.SelectedIndex == 1 ? "lineart" : "color";
+
+            status.Text = "状态：正在准备中文文生图模型...";
+            int code = await RunGeneratorProcessAsync(
+                python,
+                new[] { workerScript, "--prompt", prompt, "--style", style, "--output", outputPath },
+                appRoot,
+                "AI 生成预设");
+            if (code != 0 || !File.Exists(outputPath))
+                throw new InvalidOperationException("AI 没有成功生成图片，请查看状态信息后重试。");
+
+            using (var generated = new Bitmap(outputPath))
+            {
+                source?.Dispose();
+                source = new Bitmap(generated);
+            }
+            sourcePreview.Image?.Dispose();
+            sourcePreview.Image = new Bitmap(source);
+            fileLabel.Text = "AI 预设：" + prompt;
+            await GenerateAsync();
+            status.Text = "状态：AI 预设已生成，线稿预览完成；检查效果后点击“开始绘制”。";
+        }
+        catch (Exception ex)
+        {
+            status.Text = "状态：文字生成失败";
+            MessageBox.Show(ex.Message, "本地 AI 生成失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            textGenerationBusy = false;
+            generatePromptButton.Enabled = true;
+        }
     }
 
     private async Task LoadImageAsync()
