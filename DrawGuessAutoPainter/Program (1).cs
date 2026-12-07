@@ -580,6 +580,8 @@ public sealed class MainForm : Form
             ? NormalizePencilSketch(gray, w, h)
             : gray;
         byte[]? animePartLabels = null;
+        bool[]? diagnosticForeground = null;
+        bool[]? diagnosticEdges = null;
         List<List<Point>> paths;
         if (mode == 0 || mode == 2)
         {
@@ -621,6 +623,7 @@ public sealed class MainForm : Form
                 }
             }
             // 将主体外轮廓并入 Canny 结果，避免主体轮廓因为局部低对比而缺失。
+            diagnosticForeground = foreground;
             for (int y = 1; y < h - 1; y++)
             for (int x = 1; x < w - 1; x++)
             {
@@ -634,6 +637,7 @@ public sealed class MainForm : Form
             }
             CloseBinaryGaps(edge, w, h);
             RemoveTinyComponents(edge, w, h, Math.Max(5, 10 - detailValue / 20));
+            diagnosticEdges = edge;
             paths = TraceGraphPaths(edge, w, h)
                 .Where(p => p.Count >= 5 && PathLength(p) >= Math.Max(12, 17 - detailValue * 0.045))
                 .Select(p => SimplifyPath(p, detailValue >= 75 ? 1.35 : 1.8))
@@ -694,6 +698,7 @@ public sealed class MainForm : Form
             RemoveSolidBlobs(binary, w, h, Math.Max(180, (w * h) / 90));
             ThinBinaryImage(binary, w, h);
             RemoveTinyComponents(binary, w, h, Math.Max(4, 7 - detailValue / 30));
+            diagnosticEdges = binary;
             paths = TraceGraphPaths(binary, w, h)
                 .Where(p => p.Count >= 4 && PathLength(p) >= Math.Max(8, 10 - detailValue * 0.02))
                 .Select(p => SimplifyPath(p, 1.25))
@@ -721,7 +726,97 @@ public sealed class MainForm : Form
         // C 方案：先按笔画长度分层（大轮廓/主要结构/关键细节/辅助细节），
         // 再在每层内部用最近端点优先安排顺序，并在必要时反转笔画方向。
         paths = OrderStrokesByLayers(paths, w, h);
+        SaveDiagnosticImages(mode, w, h, analysisGray, diagnosticEdges, diagnosticForeground, animePartLabels, paths);
         return new StrokeResult { Strokes = paths, Width = w, Height = h };
+    }
+
+    private static void SaveDiagnosticImages(
+        int mode, int width, int height, byte[] gray, bool[]? edges,
+        bool[]? foreground, byte[]? labels, List<List<Point>> paths)
+    {
+        try
+        {
+            string directory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "DrawGuessAutoPainter", "Diagnostics");
+            Directory.CreateDirectory(directory);
+            string prefix = mode == 0 ? "outline" : mode == 1 ? "singleline" : "mixed";
+
+            using (var grayBitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb))
+            {
+                for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    byte value = gray[y * width + x];
+                    grayBitmap.SetPixel(x, y, Color.FromArgb(value, value, value));
+                }
+                grayBitmap.Save(Path.Combine(directory, prefix + "_01_gray.png"), ImageFormat.Png);
+            }
+
+            if (edges != null && edges.Length == width * height)
+            {
+                using var edgeBitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+                for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                    edgeBitmap.SetPixel(x, y, edges[y * width + x] ? Color.Black : Color.White);
+                edgeBitmap.Save(Path.Combine(directory, prefix + "_02_edges.png"), ImageFormat.Png);
+            }
+
+            if (foreground != null && foreground.Length == width * height)
+            {
+                using var maskBitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+                for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    bool inside = foreground[y * width + x];
+                    maskBitmap.SetPixel(x, y, inside ? Color.White : Color.Black);
+                }
+                maskBitmap.Save(Path.Combine(directory, prefix + "_03_subject_mask.png"), ImageFormat.Png);
+            }
+
+            if (labels != null && labels.Length == width * height)
+            {
+                Color[] palette =
+                {
+                    Color.Black, Color.FromArgb(35, 90, 220), Color.FromArgb(255, 70, 70),
+                    Color.FromArgb(255, 180, 40), Color.FromArgb(255, 110, 180),
+                    Color.FromArgb(80, 210, 210), Color.FromArgb(70, 180, 90)
+                };
+                using var semanticBitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+                for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    byte label = labels[y * width + x];
+                    semanticBitmap.SetPixel(x, y, palette[Math.Min(label, (byte)(palette.Length - 1))]);
+                }
+                semanticBitmap.Save(Path.Combine(directory, prefix + "_04_semantic_mask.png"), ImageFormat.Png);
+            }
+
+            using (var pathBitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb))
+            using (var graphics = Graphics.FromImage(pathBitmap))
+            using (var pen = new Pen(Color.Black, 1.0f))
+            {
+                graphics.Clear(Color.White);
+                graphics.SmoothingMode = SmoothingMode.None;
+                foreach (var path in paths)
+                    if (path.Count >= 2) graphics.DrawLines(pen, path.ToArray());
+                pathBitmap.Save(Path.Combine(directory, prefix + "_05_final_paths.png"), ImageFormat.Png);
+            }
+
+            File.WriteAllText(Path.Combine(directory, "README.txt"),
+                "DrawGuessAutoPainter diagnostic images.\r\n" +
+                "01_gray: resized grayscale/normalized input.\r\n" +
+                "02_edges: edge/binary image before path tracing.\r\n" +
+                "03_subject_mask: IS-Net foreground mask (outline/mixed only).\r\n" +
+                "04_semantic_mask: anime part labels; black=background, blue=hair, red=eyes, orange=mouth, pink=face, cyan=skin, green=clothes.\r\n" +
+                "05_final_paths: paths after filtering and ordering.\r\n" +
+                "Processing size: " + width + " x " + height + "\r\n");
+        }
+        catch (Exception ex)
+        {
+            // 诊断导出不能中断正常识别和绘画。
+            System.Diagnostics.Debug.WriteLine("Diagnostic export failed: " + ex.Message);
+        }
     }
 
     private static void MarkStrokeNeighborhood(bool[] mask, int width, int height, IReadOnlyList<Point> path, int radius)
