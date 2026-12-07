@@ -535,7 +535,9 @@ public sealed class MainForm : Form
         }
         // 单线模式保留更高的输入分辨率，减少放大画布时五官和发丝细节丢失；
         // 其他模式也小幅提高分辨率，但控制上限以兼顾处理速度和内存。
-        int maxProcessingSide = mode == 1 ? 1400 : 1000;
+        // 适度提高处理分辨率：单线负责保留小五官，描边层保留饰品与外轮廓；
+        // 采用 1600/1200 上限，避免 16GB 内存设备在多张临时掩膜上出现过高峰值。
+        int maxProcessingSide = mode == 1 ? 1600 : 1200;
         double downscale = Math.Min(1.0, maxProcessingSide / (double)Math.Max(original.Width, original.Height));
         int w = Math.Max(5, (int)Math.Round(original.Width * downscale));
         int h = Math.Max(5, (int)Math.Round(original.Height * downscale));
@@ -823,13 +825,22 @@ public sealed class MainForm : Form
             if (diagonal < 8.0 || length / Math.Max(1.0, diagonal) > 3.2) return false;
             return true;
         }
+        // 眼睛区域容易把瞳孔高光、睫毛和虹膜边缘拆成大量短碎线。
+        // 短眼线只保留形状相对稳定的路径；闭合小环（如瞳孔/饰品环）单独放行。
+        double diagonalSize = Math.Sqrt(
+            Math.Pow(path.Max(p => p.X) - path.Min(p => p.X), 2) +
+            Math.Pow(path.Max(p => p.Y) - path.Min(p => p.Y), 2));
+        double tortuosity = length / Math.Max(1.0, diagonalSize);
+        bool compactLoop = path.Count >= 5 &&
+            DistanceSquared(path[0], path[^1]) <= Math.Max(9.0, length * length * 0.025) &&
+            diagonalSize >= 2.0;
         return region switch
         {
-            2 => length >= 3.2,   // 眼睛
-            3 => length >= 3.0,   // 嘴部
+            2 => compactLoop ? length >= 5.0 : length >= 4.0 && tortuosity <= 3.6, // 眼睛：减少瞳孔碎线
+            3 => length >= 3.5,   // 嘴部
             4 => length >= 8.0,   // 脸部轮廓：避免纹理短线
             5 => length >= 9.0,   // 皮肤：压制阴影碎线
-            6 => length >= 11.0,  // 衣服：只保留主要褶皱/轮廓
+            6 => compactLoop ? length >= 5.5 : length >= 9.0, // 饰品环优先保留，衣褶仍过滤碎线
             _ => false
         };
     }
