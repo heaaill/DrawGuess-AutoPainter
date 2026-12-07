@@ -568,8 +568,12 @@ public sealed class MainForm : Form
         }
 
         byte[] gray = ReadGray(work);
-        // 黑白/低饱和图片缺少色彩线索，先按灰度直方图拉开有效对比度，保留原图几何结构。
-        if (IsMostlyGrayscale(work)) gray = StretchGrayContrast(gray);
+        // 铅笔素描/灰度漫画先做纸面光照归一化：压低纸张底色与大面积铅笔铺灰，
+        // 强化真正的细线；彩色图片仍走原始灰度流程，避免破坏色彩边界。
+        bool grayscaleInput = IsMostlyGrayscale(work);
+        byte[] analysisGray = grayscaleInput
+            ? NormalizePencilSketch(gray, w, h)
+            : gray;
         byte[]? animePartLabels = null;
         List<List<Point>> paths;
         if (mode == 0 || mode == 2)
@@ -594,7 +598,7 @@ public sealed class MainForm : Form
             CloseBinaryGaps(foreground, w, h);
             DilateBinary(foreground, w, h, 1);
 
-            byte[] blurred = GaussianBlurGray(gray, w, h);
+            byte[] blurred = GaussianBlurGray(analysisGray, w, h);
             bool[] edge = CannyEdges(blurred, w, h, detailValue);
             // 描边模式只提取主体轮廓和主要结构以缩短处理时间；只有混合模式才额外跑细节边缘。
             if (mode == 2)
@@ -636,10 +640,10 @@ public sealed class MainForm : Form
             // 但严格限制在 AI 前景内，避免把整张背景转成杂乱线条。
             if (mode == 2)
             {
-                int threshold = CalculateOtsuThreshold(gray);
+                int threshold = CalculateOtsuThreshold(analysisGray);
                 bool[] innerLines = new bool[w * h];
                 for (int i = 0; i < innerLines.Length; i++)
-                    innerLines[i] = foreground[i] && gray[i] < threshold;
+                    innerLines[i] = foreground[i] && analysisGray[i] < threshold;
                 RemoveTinyComponents(innerLines, w, h, Math.Max(4, 8 - detailValue / 22));
                 RemoveSolidBlobs(innerLines, w, h, Math.Max(160, (w * h) / 100));
                 ThinBinaryImage(innerLines, w, h);
@@ -663,9 +667,9 @@ public sealed class MainForm : Form
             }
 
             // 单线模式：Otsu 自动阈值 + 连通域清理 + Zhang-Suen 骨架化。
-            int threshold = CalculateOtsuThreshold(gray);
+            int threshold = CalculateOtsuThreshold(analysisGray);
             bool[] binary = new bool[w * h];
-            for (int i = 0; i < binary.Length; i++) binary[i] = gray[i] < threshold;
+            for (int i = 0; i < binary.Length; i++) binary[i] = analysisGray[i] < threshold;
 
             // 只在动漫头发语义区域使用局部自适应阈值；脸部、五官、衣服继续沿用原单线算法。
             // OpenCV 处理失败时保留原始 Otsu 结果，确保旧流程可回退。
@@ -673,7 +677,7 @@ public sealed class MainForm : Form
             {
                 try
                 {
-                    bool[] hairAdaptive = BuildHairAdaptiveBinary(gray, animePartLabels, w, h);
+                    bool[] hairAdaptive = BuildHairAdaptiveBinary(analysisGray, animePartLabels, w, h);
                     for (int i = 0; i < binary.Length; i++)
                         if (animePartLabels[i] == 1) binary[i] = hairAdaptive[i];
                 }
@@ -700,7 +704,7 @@ public sealed class MainForm : Form
         {
             try
             {
-                AddAnimeEyeRefinementPaths(paths, gray, animePartLabels, w, h, detailValue);
+                AddAnimeEyeRefinementPaths(paths, analysisGray, animePartLabels, w, h, detailValue);
             }
             catch { /* 局部精修失败时保留原始识别结果 */ }
         }
@@ -1323,6 +1327,38 @@ public sealed class MainForm : Form
         return result;
     }
 
+    private static byte[] NormalizePencilSketch(byte[] gray, int width, int height)
+    {
+        if (gray.Length != width * height)
+            throw new ArgumentException("素描归一化输入尺寸不匹配。");
+
+        using var source = new OpenCvSharp.Mat(height, width, OpenCvSharp.MatType.CV_8UC1);
+        System.Runtime.InteropServices.Marshal.Copy(gray, 0, source.Data, gray.Length);
+
+        // 大尺度形态学开运算估计纸面底色，再做 black-hat（底色 - 原图）。
+        // 这样保留铅笔细线，同时削弱纸张阴影、扫描渐变和大面积灰色铺调。
+        int kernelSize = Math.Clamp(Math.Min(width, height) / 18, 9, 31);
+        if (kernelSize % 2 == 0) kernelSize++;
+        using var kernel = OpenCvSharp.Cv2.GetStructuringElement(
+            OpenCvSharp.MorphShapes.Ellipse,
+            new OpenCvSharp.Size(kernelSize, kernelSize));
+        using var background = new OpenCvSharp.Mat();
+        using var ink = new OpenCvSharp.Mat();
+        using var denoised = new OpenCvSharp.Mat();
+        using var normalized = new OpenCvSharp.Mat();
+
+        OpenCvSharp.Cv2.MorphologyEx(source, background, OpenCvSharp.MorphTypes.Open, kernel);
+        OpenCvSharp.Cv2.Subtract(background, source, ink);
+        OpenCvSharp.Cv2.GaussianBlur(ink, denoised, new OpenCvSharp.Size(3, 3), 0);
+        OpenCvSharp.Cv2.Normalize(denoised, normalized, 0, 255, OpenCvSharp.NormTypes.MinMax);
+
+        byte[] result = new byte[gray.Length];
+        System.Runtime.InteropServices.Marshal.Copy(normalized.Data, result, 0, result.Length);
+        // 下游统一使用“黑线为低值、白底为高值”的灰度约定。
+        for (int i = 0; i < result.Length; i++) result[i] = (byte)(255 - result[i]);
+        return result;
+    }
+
     private static bool[] BuildHairAdaptiveBinary(byte[] gray, byte[] labels, int width, int height)
     {
         if (gray.Length != width * height || labels.Length != gray.Length)
@@ -1342,7 +1378,7 @@ public sealed class MainForm : Form
         OpenCvSharp.Cv2.AdaptiveThreshold(
             source, adaptive, 255,
             OpenCvSharp.AdaptiveThresholdTypes.GaussianC,
-            OpenCvSharp.ThresholdTypes.BinaryInv, 17, 6);
+            OpenCvSharp.ThresholdTypes.BinaryInv, 25, 9);
         using var connected = new OpenCvSharp.Mat();
         OpenCvSharp.Cv2.MorphologyEx(adaptive, connected, OpenCvSharp.MorphTypes.Close, kernel);
 
