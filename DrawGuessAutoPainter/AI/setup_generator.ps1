@@ -10,7 +10,7 @@ if (-not (Test-Path $python)) {
     Write-Output "正在下载 Python 3.11 运行环境..."
     Invoke-WebRequest -Uri $url -OutFile $installer
     Write-Output "正在安装本地 Python..."
-    $args = @("/quiet", "InstallAllUsers=0", "Include_launcher=0", "Include_pip=1", "Include_test=0", "PrependPath=0", "Shortcuts=0", "TargetDir=$pythonDir")
+    $args = @("/quiet", "InstallAllUsers=0", "Include_launcher=0", "Include_pip=1", "Include_test=0", "PrependPath=0", "Shortcuts=0", "TargetDir=`"$pythonDir`"")
     $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "Python 安装失败，退出代码：$($p.ExitCode)" }
 }
