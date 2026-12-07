@@ -253,7 +253,7 @@ public sealed class MainForm : Form
 
         var processingRow = NewRow();
         processingRow.Controls.Add(new Label { Text = "线条提取：", AutoSize = true, Padding = new Padding(0, 7, 0, 0) });
-        processingMode.Items.AddRange(new object[] { "描边模式（简洁轮廓）", "单线模式（线稿 / 图标）", "混合模式（日漫推荐：主体 + 内部细节）" });
+        processingMode.Items.AddRange(new object[] { "描边模式（简洁轮廓）", "单线模式（线稿 / 图标）", "混合模式（日漫推荐：主体 + 内部细节）", "双阶段模式（单线底稿 → 描边补充）" });
         processingMode.SelectedIndex = 2;
         processingMode.SelectedIndexChanged += (_, _) =>
         {
@@ -475,6 +475,8 @@ public sealed class MainForm : Form
         {
             0 => $"状态：描边模式，正在运行主体识别和边缘提取（{modelFile}）…",
             1 => "状态：单线模式，正在执行 Otsu 二值化和骨架提取…",
+            2 => $"状态：混合模式，正在提取 AI 主体和内部线稿（{modelFile}）…",
+            3 => "状态：双阶段模式，先生成单线底稿，再补充描边细节…",
             _ => $"状态：混合模式，正在提取 AI 主体和内部线稿（{modelFile}）…"
         };
         try
@@ -507,6 +509,30 @@ public sealed class MainForm : Form
 
     private StrokeResult GenerateStrokes(Bitmap original, string modelFile, int detailValue, int mode)
     {
+        // 双阶段：先生成高分辨率单线底稿，再生成描边补充；统一坐标后过滤高度重合的重复线。
+        if (mode == 3)
+        {
+            var baseResult = GenerateStrokes(original, modelFile, detailValue, 1);
+            var outlineResult = GenerateStrokes(original, modelFile, detailValue, 0);
+            double sx = baseResult.Width / (double)Math.Max(1, outlineResult.Width);
+            double sy = baseResult.Height / (double)Math.Max(1, outlineResult.Height);
+            bool[] occupied = new bool[baseResult.Width * baseResult.Height];
+            foreach (var stroke in baseResult.Strokes)
+                MarkStrokeNeighborhood(occupied, baseResult.Width, baseResult.Height, stroke, 4);
+
+            var combined = new List<List<Point>>(baseResult.Strokes);
+            foreach (var stroke in outlineResult.Strokes)
+            {
+                var mapped = stroke.Select(p => new Point(
+                    Math.Clamp((int)Math.Round(p.X * sx), 0, baseResult.Width - 1),
+                    Math.Clamp((int)Math.Round(p.Y * sy), 0, baseResult.Height - 1))).ToList();
+                if (mapped.Count < 2 || IsMostlyCoveredByBase(mapped, occupied, baseResult.Width, baseResult.Height))
+                    continue;
+                combined.Add(mapped);
+            }
+            combined = OrderStrokesByLayers(combined, baseResult.Width, baseResult.Height);
+            return new StrokeResult { Strokes = combined, Width = baseResult.Width, Height = baseResult.Height };
+        }
         // 单线模式保留更高的输入分辨率，减少放大画布时五官和发丝细节丢失；
         // 其他模式也小幅提高分辨率，但控制上限以兼顾处理速度和内存。
         int maxProcessingSide = mode == 1 ? 1400 : 1000;
@@ -658,6 +684,44 @@ public sealed class MainForm : Form
         // 再在每层内部用最近端点优先安排顺序，并在必要时反转笔画方向。
         paths = OrderStrokesByLayers(paths, w, h);
         return new StrokeResult { Strokes = paths, Width = w, Height = h };
+    }
+
+    private static void MarkStrokeNeighborhood(bool[] mask, int width, int height, IReadOnlyList<Point> path, int radius)
+    {
+        foreach (var p in path)
+        {
+            for (int dy = -radius; dy <= radius; dy++)
+            for (int dx = -radius; dx <= radius; dx++)
+            {
+                if (dx * dx + dy * dy > radius * radius) continue;
+                int x = p.X + dx, y = p.Y + dy;
+                if (x >= 0 && y >= 0 && x < width && y < height)
+                    mask[y * width + x] = true;
+            }
+        }
+    }
+
+    private static bool IsMostlyCoveredByBase(IReadOnlyList<Point> path, bool[] occupied, int width, int height)
+    {
+        int samples = 0, covered = 0;
+        int stride = Math.Max(1, path.Count / 24);
+        for (int i = 0; i < path.Count; i += stride)
+        {
+            Point p = path[i];
+            if (p.X < 0 || p.Y < 0 || p.X >= width || p.Y >= height) continue;
+            samples++;
+            if (occupied[p.Y * width + p.X]) covered++;
+        }
+        if (path.Count > 0)
+        {
+            Point p = path[^1];
+            if (p.X >= 0 && p.Y >= 0 && p.X < width && p.Y < height)
+            {
+                samples++;
+                if (occupied[p.Y * width + p.X]) covered++;
+            }
+        }
+        return samples > 0 && covered / (double)samples >= 0.68;
     }
 
     private static List<List<Point>> SimplifySketchPaths(List<List<Point>> input, int width, int height, int mode, int detailValue, byte[]? animePartLabels = null)
