@@ -1,0 +1,5 @@
+Taiyi-Stable-Diffusion-1B-Chinese-v0.1
+Source: https://huggingface.co/IDEA-CCNL/Taiyi-Stable-Diffusion-1B-Chinese-v0.1
+Pinned revision: 4e773638b266e88e3a18d6a4ecff91cdb472da6f
+Model license: CreativeML OpenRAIL-M
+The model is downloaded to the user's local application data directory on first use.
