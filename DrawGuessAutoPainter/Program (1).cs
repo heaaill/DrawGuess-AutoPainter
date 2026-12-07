@@ -339,7 +339,7 @@ public sealed class MainForm : Form
         });
         content.Controls.Add(new Label
         {
-            Text = "开始后有 4 秒切回游戏。绘画期间：全局 F8 暂停/继续，F9 紧急停止；也可使用窗口内停止按钮。曲线使用分组 SendInput 轨迹；默认采用日漫中等细节线稿，模型在本机运行，不需要联网。",
+            Text = "首次使用文字生成需要联网安装运行环境并下载模型；准备完成后可离线生成。检查线稿预览后点击“开始绘制”。绘画期间：全局 F8 暂停/继续，F9 紧急停止；也可使用窗口内停止按钮。",
             AutoSize = true, MaximumSize = new Size(450, 0), Margin = new Padding(3)
         });
         content.Controls.Add(status);
