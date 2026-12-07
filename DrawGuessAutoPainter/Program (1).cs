@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
+using OpenCvSharp;
 
 internal static class Program
 {
@@ -617,6 +618,19 @@ public sealed class MainForm : Form
             int threshold = CalculateOtsuThreshold(gray);
             bool[] binary = new bool[w * h];
             for (int i = 0; i < binary.Length; i++) binary[i] = gray[i] < threshold;
+
+            // 只在动漫头发语义区域使用局部自适应阈值；脸部、五官、衣服继续沿用原单线算法。
+            // OpenCV 处理失败时保留原始 Otsu 结果，确保旧流程可回退。
+            if (animePartLabels != null)
+            {
+                try
+                {
+                    bool[] hairAdaptive = BuildHairAdaptiveBinary(gray, animePartLabels, w, h);
+                    for (int i = 0; i < binary.Length; i++)
+                        if (animePartLabels[i] == 1) binary[i] = hairAdaptive[i];
+                }
+                catch { /* OpenCV/本地运行库异常时回退 Otsu，不影响绘画 */ }
+            }
             RemoveTinyComponents(binary, w, h, Math.Max(3, 7 - detailValue / 25));
             // 实心大色块会产生冗长的内部骨架；先识别过大的实心区域并清除，
             // 让该模式主要处理线稿和轮廓，而不是把整片黑色区域画成蜘蛛网。
@@ -1091,6 +1105,37 @@ public sealed class MainForm : Form
             foreach (int next in Neighbors(i))
                 if (!visited.Contains(Key(i, next))) Walk(i, next);
         }
+        return result;
+    }
+
+    private static bool[] BuildHairAdaptiveBinary(byte[] gray, byte[] labels, int width, int height)
+    {
+        if (gray.Length != width * height || labels.Length != gray.Length)
+            throw new ArgumentException("头发自适应阈值输入尺寸不匹配。");
+
+        // 头发分区太少时不做局部增强，避免错误分割把背景误当头发。
+        int hairPixels = labels.Count(label => label == 1);
+        if (hairPixels < Math.Max(80, gray.Length / 500)) return new bool[gray.Length];
+
+        using var source = new OpenCvSharp.Mat(height, width, OpenCvSharp.MatType.CV_8UC1);
+        System.Runtime.InteropServices.Marshal.Copy(gray, 0, source.Data, gray.Length);
+        using var adaptive = new OpenCvSharp.Mat();
+        using var kernel = OpenCvSharp.Cv2.GetStructuringElement(
+            OpenCvSharp.MorphShapes.Close, new OpenCvSharp.Size(3, 3));
+
+        // 高斯自适应阈值适合处理头发局部明暗变化；轻微闭运算连接被高光切断的发束边缘。
+        OpenCvSharp.Cv2.AdaptiveThreshold(
+            source, adaptive, 255,
+            OpenCvSharp.AdaptiveThresholdTypes.GaussianC,
+            OpenCvSharp.ThresholdTypes.BinaryInv, 17, 6);
+        using var connected = new OpenCvSharp.Mat();
+        OpenCvSharp.Cv2.MorphologyEx(adaptive, connected, OpenCvSharp.MorphTypes.Close, kernel);
+
+        byte[] pixels = new byte[gray.Length];
+        System.Runtime.InteropServices.Marshal.Copy(connected.Data, pixels, 0, pixels.Length);
+        bool[] result = new bool[pixels.Length];
+        for (int i = 0; i < pixels.Length; i++)
+            result[i] = pixels[i] != 0;
         return result;
     }
 
