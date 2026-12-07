@@ -156,6 +156,17 @@ public sealed class MainForm : Form
         BorderStyle = BorderStyle.FixedSingle, BackColor = Color.White,
         Margin = new Padding(3, 5, 3, 8)
     };
+    private readonly PictureBox printPreview = new()
+    {
+        Width = 340, Height = 190, SizeMode = PictureBoxSizeMode.Zoom,
+        BorderStyle = BorderStyle.FixedSingle, BackColor = Color.White,
+        Margin = new Padding(3, 5, 3, 8)
+    };
+    private readonly Label calibrationInfo = new()
+    {
+        AutoSize = true, Text = "画布区域：尚未校准", MaximumSize = new Size(440, 0),
+        Margin = new Padding(3, 2, 3, 6)
+    };
     private readonly Label fileLabel = new()
     {
         AutoSize = true, Text = "尚未选择图片", MaximumSize = new Size(420, 0)
@@ -268,6 +279,9 @@ public sealed class MainForm : Form
         content.Controls.Add(new Label { Text = "预期绘画效果（与实际绘制使用同一套路径）：", AutoSize = true, Margin = new Padding(3, 4, 3, 0) });
         content.Controls.Add(linePreview);
         content.Controls.Add(orderInfo);
+        content.Controls.Add(new Label { Text = "模拟打印预览（按实际画布比例适配）：", AutoSize = true, Margin = new Padding(3, 4, 3, 0) });
+        content.Controls.Add(printPreview);
+        content.Controls.Add(calibrationInfo);
 
         var row2 = NewRow();
         row2.Controls.Add(new Label { Text = "细节程度：", AutoSize = true, Padding = new Padding(0, 8, 0, 0) });
@@ -339,6 +353,7 @@ public sealed class MainForm : Form
             source?.Dispose();
             sourcePreview.Image?.Dispose();
             linePreview.Image?.Dispose();
+            printPreview.Image?.Dispose();
             lock (sessionLock) { modelSession?.Dispose(); modelSession = null; animePartsSession?.Dispose(); animePartsSession = null; }
             pauseGate.Dispose();
         };
@@ -487,6 +502,7 @@ public sealed class MainForm : Form
             strokeWidth = result.Width;
             strokeHeight = result.Height;
             UpdateLinePreview();
+            UpdatePrintPreview();
             int p1 = Math.Max(1, (int)Math.Ceiling(strokes.Count * 0.14));
             int p2 = Math.Max(p1, (int)Math.Ceiling(strokes.Count * 0.42));
             int p3 = Math.Max(p2, (int)Math.Ceiling(strokes.Count * 0.78));
@@ -1629,6 +1645,68 @@ public sealed class MainForm : Form
         return smooth;
     }
 
+    private void UpdatePrintPreview()
+    private void UpdatePrintPreview()
+    {
+        const int previewWidth = 340, previewHeight = 190, outerPadding = 10;
+        var bmp = new Bitmap(previewWidth, previewHeight);
+        using (Graphics g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.White);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using var framePen = new Pen(Color.DimGray, 1.2f);
+            using var innerPen = new Pen(Color.LightGray, 1f) { DashStyle = DashStyle.Dash };
+
+            float frameX = 9, frameY = 8, frameW = previewWidth - 18, frameH = previewHeight - 16;
+            g.DrawRectangle(framePen, frameX, frameY, frameW, frameH);
+
+            if (topLeft.HasValue && bottomRight.HasValue &&
+                bottomRight.Value.X > topLeft.Value.X && bottomRight.Value.Y > topLeft.Value.Y)
+            {
+                double targetW = bottomRight.Value.X - topLeft.Value.X;
+                double targetH = bottomRight.Value.Y - topLeft.Value.Y;
+                float pageScale = (float)Math.Min(frameW / targetW, frameH / targetH);
+                float pageW = (float)(targetW * pageScale);
+                float pageH = (float)(targetH * pageScale);
+                float pageX = frameX + (frameW - pageW) / 2f;
+                float pageY = frameY + (frameH - pageH) / 2f;
+                g.DrawRectangle(framePen, pageX, pageY, pageW, pageH);
+
+                float inset = Math.Max(2f, outerPadding * pageScale);
+                float drawX = pageX + inset, drawY = pageY + inset;
+                float drawW = Math.Max(1f, pageW - inset * 2f);
+                float drawH = Math.Max(1f, pageH - inset * 2f);
+                g.DrawRectangle(innerPen, drawX, drawY, drawW, drawH);
+
+                if (strokeWidth > 0 && strokeHeight > 0 && strokes.Count > 0)
+                {
+                    float scale = Math.Min(drawW / strokeWidth, drawH / strokeHeight);
+                    float ox = drawX + (drawW - strokeWidth * scale) / 2f;
+                    float oy = drawY + (drawH - strokeHeight * scale) / 2f;
+                    using var ink = new Pen(Color.Black, 1.05f);
+                    foreach (var path in strokes)
+                    {
+                        if (path == null || path.Count < 2) continue;
+                        var points = path.Select(pt => new PointF(ox + pt.X * scale, oy + pt.Y * scale)).ToArray();
+                        g.DrawLines(ink, points);
+                    }
+                }
+            }
+            else
+            {
+                using var hintFont = new Font("Microsoft YaHei UI", 9f);
+                using var hintBrush = new SolidBrush(Color.Gray);
+                using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString("先记录画布左上角和右下角", hintFont, hintBrush,
+                    new RectangleF(frameX, frameY, frameW, frameH), format);
+            }
+        }
+
+        var old = printPreview.Image;
+        printPreview.Image = bmp;
+        old?.Dispose();
+    }
+
     private void UpdateLinePreview()
     {
         var bmp = new Bitmap(340, 190);
@@ -1909,6 +1987,13 @@ public sealed class MainForm : Form
         WindowState = FormWindowState.Normal;
         Activate();
         status.Text = $"已记录 {(captureTop ? "左上角" : "右下角" )}：{p.X},{p.Y}";
+        UpdatePrintPreview();
+        if (topLeft.HasValue && bottomRight.HasValue)
+        {
+            int w = bottomRight.Value.X - topLeft.Value.X;
+            int h = bottomRight.Value.Y - topLeft.Value.Y;
+            calibrationInfo.Text = $"画布区域：{w} × {h} 像素（已记录左上角和右下角）";
+        }
     }
 
     // 缺失的停止方法：供停止按钮、F9 和关闭窗口共用。
