@@ -1646,7 +1646,6 @@ public sealed class MainForm : Form
     }
 
     private void UpdatePrintPreview()
-    private void UpdatePrintPreview()
     {
         const int previewWidth = 340, previewHeight = 190, outerPadding = 10;
         var bmp = new Bitmap(previewWidth, previewHeight);
