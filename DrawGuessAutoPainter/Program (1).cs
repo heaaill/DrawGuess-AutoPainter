@@ -815,7 +815,17 @@ public sealed class MainForm : Form
         catch (Exception ex)
         {
             // 诊断导出不能中断正常识别和绘画。
-            System.Diagnostics.Debug.WriteLine("Diagnostic export failed: " + ex.Message);
+            System.Diagnostics.Debug.WriteLine("Diagnostic export failed: " + ex);
+            try
+            {
+                MessageBox.Show(
+                    "诊断图片导出失败：\r\n" + ex.Message + "\r\n\r\n保存位置：\r\n" +
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DrawGuessAutoPainter", "Diagnostics"),
+                    "自动绘画器 - 诊断导出错误",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+            catch { /* UI 提示失败时仍不影响正常识别 */ }
         }
     }
 
