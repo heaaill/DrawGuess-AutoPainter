@@ -534,7 +534,7 @@ public sealed class MainForm : Form
             double sy = baseResult.Height / (double)Math.Max(1, outlineResult.Height);
             bool[] occupied = new bool[baseResult.Width * baseResult.Height];
             foreach (var stroke in baseResult.Strokes)
-                MarkStrokeNeighborhood(occupied, baseResult.Width, baseResult.Height, stroke, 4);
+                MarkStrokeNeighborhood(occupied, baseResult.Width, baseResult.Height, stroke, 6);
 
             var combined = new List<List<Point>>(baseResult.Strokes);
             foreach (var stroke in outlineResult.Strokes)
@@ -542,9 +542,14 @@ public sealed class MainForm : Form
                 var mapped = stroke.Select(p => new Point(
                     Math.Clamp((int)Math.Round(p.X * sx), 0, baseResult.Width - 1),
                     Math.Clamp((int)Math.Round(p.Y * sy), 0, baseResult.Height - 1))).ToList();
+
+                // 第二阶段不仅要避开底稿，也要避开已经接纳的描边线；
+                // 否则同一张脸/同一条衣褶会被多条相邻边缘反复描黑。
                 if (mapped.Count < 2 || IsMostlyCoveredByBase(mapped, occupied, baseResult.Width, baseResult.Height))
                     continue;
+
                 combined.Add(mapped);
+                MarkStrokeNeighborhood(occupied, baseResult.Width, baseResult.Height, mapped, 5);
             }
             // 不再全局重排：列表前半段必须完整画完单线底稿，后半段才补描边。
             return new StrokeResult { Strokes = combined, Width = baseResult.Width, Height = baseResult.Height };
@@ -932,10 +937,11 @@ public sealed class MainForm : Form
         if (accessoryLoop) return true;
         return region switch
         {
-            2 => compactLoop ? length >= 5.0 : length >= 4.0 && tortuosity <= 3.6, // 眼睛：减少瞳孔碎线
-            3 => length >= 3.5,   // 嘴部
-            4 => length >= 12.0 && tortuosity <= 2.45, // 脸部只留较长、平顺的轮廓，过滤鼻梁/脸颊阴影碎线
-            5 => length >= 13.0 && tortuosity <= 2.35, // 皮肤区域强力压制铅笔阴影与交叉纹理
+            2 => compactLoop ? length >= 5.5 && diagonalSize <= 22.0
+                : length >= 7.0 && diagonalSize <= 34.0 && tortuosity <= 2.15, // 眼睛只留紧凑、平顺的眼眶/瞳孔线
+            3 => length >= 4.5 && length <= 28.0 && tortuosity <= 2.8, // 嘴部只留局部结构，避免长纹理穿过面部
+            4 => length >= 14.0 && diagonalSize >= 8.0 && tortuosity <= 2.15, // 脸部只留完整、平顺的外轮廓
+            5 => length >= 16.0 && tortuosity <= 2.0, // 皮肤区域强力压制铅笔阴影与交叉纹理
             6 => compactLoop ? length >= 5.5 : length >= 9.0, // 饰品环优先保留，衣褶仍过滤碎线
             _ => false
         };
