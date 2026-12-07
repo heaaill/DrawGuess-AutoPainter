@@ -983,6 +983,7 @@ public sealed class MainForm : Form
         Point current = new(width / 2, height / 2);
         foreach (var layer in layers)
         {
+            var layerRoute = new List<List<Point>>(layer.Count);
             while (layer.Count > 0)
             {
                 int bestIndex = -1;
@@ -1005,11 +1006,55 @@ public sealed class MainForm : Form
                 var chosen = layer[bestIndex];
                 layer.RemoveAt(bestIndex);
                 if (reverse) chosen.Reverse();
-                ordered.Add(chosen);
+                layerRoute.Add(chosen);
                 current = chosen[^1];
             }
+
+            // 最近端点贪心先给出稳定初始路线，再用有限轮 2-opt 消除明显的交叉空跑。
+            // 仅调整同一优先级层内部的笔画顺序和方向，不跨层移动，不连接原本不相连的线。
+            ImproveLayerRoute(layerRoute, maxPasses: 2);
+            ordered.AddRange(layerRoute);
+            if (layerRoute.Count > 0) current = layerRoute[^1][^1];
         }
         return ordered;
+    }
+
+    private static void ImproveLayerRoute(List<List<Point>> route, int maxPasses)
+    {
+        int count = route.Count;
+        if (count < 4) return;
+
+        for (int pass = 0; pass < maxPasses; pass++)
+        {
+            bool improved = false;
+            for (int i = 0; i < count - 2; i++)
+            {
+                if (route[i].Count < 2) continue;
+                for (int k = i + 1; k < count - 1; k++)
+                {
+                    if (route[k].Count < 2 || route[i + 1].Count < 2) continue;
+
+                    // 原路线：A.end -> B.start，以及 C.end -> D.start。
+                    // 反转 B..C 的访问顺序并逐笔反向后，连接变为 A.end -> C.end、
+                    // B.start -> D.start。笔画本身的几何形状完全不变。
+                    double oldCost =
+                        DistanceSquared(route[i][^1], route[i + 1][0]) +
+                        DistanceSquared(route[k][^1], route[k + 1][0]);
+                    double newCost =
+                        DistanceSquared(route[i][^1], route[k][^1]) +
+                        DistanceSquared(route[i + 1][0], route[k + 1][0]);
+
+                    if (newCost + 0.01 >= oldCost) continue;
+
+                    route.Reverse(i + 1, k - i);
+                    for (int j = i + 1; j <= k; j++)
+                        route[j].Reverse();
+                    improved = true;
+                }
+            }
+
+            if (!improved) break;
+        }
     }
 
     private static double DistanceSquared(Point a, Point b)
