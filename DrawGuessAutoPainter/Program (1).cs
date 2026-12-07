@@ -764,18 +764,23 @@ public sealed class MainForm : Form
 
     private static List<List<Point>> SimplifySketchPaths(List<List<Point>> input, int width, int height, int mode, int detailValue, byte[]? animePartLabels = null)
     {
-        // 有动漫语义分区时降低全局最短线长，让眼睛和嘴部的小结构得以保留。
+        // 动漫模式提高通用最短笔画长度到 15，过滤短碎线；
+        // 眼睛与嘴部通过语义区域例外保留必要的小五官线条。
         double scale = Math.Sqrt((double)width * height);
-        // 动漫分割会把一根发束的边缘切成很多短碎路径；提高基础长度门槛，
-        // 眼睛/嘴部仍由语义区域规则单独放行。
-        double minLength = animePartLabels != null ? 7.5 : Math.Max(6.5, scale * (detailValue >= 70 ? 0.0075 : 0.0095));
+        double minLength = animePartLabels != null ? 15.0 : Math.Max(6.5, scale * (detailValue >= 70 ? 0.0075 : 0.0095));
         double tolerance = detailValue >= 75 ? 1.05 : detailValue >= 45 ? 1.25 : 1.45;
 
         var candidates = input
-            .Where(p => p != null && p.Count >= 3 && PathLength(p) >= minLength &&
+            .Where(p => p != null && p.Count >= 3 &&
+                (animePartLabels == null
+                    ? PathLength(p) >= minLength
+                    : MeetsAnimeMinimumLength(p, animePartLabels, width, minLength)) &&
                 (animePartLabels == null || KeepAnimeRegionStroke(p, animePartLabels, width, height, detailValue, hairOnly: false)))
             .Select(p => SmoothCurvePath(SimplifyPath(p, tolerance)))
-            .Where(p => p.Count >= 2 && PathLength(p) >= minLength * 0.82)
+            .Where(p => p.Count >= 2 &&
+                (animePartLabels == null
+                    ? PathLength(p) >= minLength * 0.82
+                    : MeetsAnimeMinimumLength(p, animePartLabels, width, minLength * 0.82)))
             .ToList();
         if (candidates.Count <= 420)
             return candidates.OrderByDescending(PathLength).ToList();
@@ -892,6 +897,32 @@ public sealed class MainForm : Form
 
     // 7 类标签：0 背景、1 头发、2 眼睛、3 嘴部、4 脸部、5 皮肤、6 衣服。
     // 发区压制短碎边缘，眼睛/嘴部保留更短的线，衣服只保留主要结构线。
+    private static bool MeetsAnimeMinimumLength(List<Point> path, byte[] labels, int width, double generalMinimum)
+    {
+        // 采样路径上的语义标签，找出占比最高的区域；只给眼睛/嘴部保留短线例外。
+        int[] votes = new int[7];
+        int stride = Math.Max(1, path.Count / 24);
+        for (int i = 0; i < path.Count; i += stride)
+        {
+            Point p = path[i];
+            if (p.X < 0 || p.Y < 0 || p.X >= width || p.Y * width + p.X >= labels.Length) continue;
+            byte label = labels[p.Y * width + p.X];
+            if (label < votes.Length) votes[label]++;
+        }
+
+        int region = 0;
+        for (int i = 1; i < votes.Length; i++)
+            if (votes[i] > votes[region]) region = i;
+
+        double minimum = region switch
+        {
+            2 => 7.0,  // 眼睛：保留眼眶与瞳孔关键线
+            3 => 4.5,  // 嘴部：保留短小但必要的表情线
+            _ => generalMinimum
+        };
+        return PathLength(path) >= minimum;
+    }
+
     private static bool KeepAnimeRegionStroke(List<Point> path, byte[] labels, int width, int height, int detailValue, bool hairOnly = false)
     {
         int[] votes = new int[7];
